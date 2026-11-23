@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
 use crate::domain::models::{TicketCategoryWithParent, TicketPriority};
@@ -167,3 +168,130 @@ pub struct UpdateTicketPriorityRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteTicketPriorityResponse;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketResponse {
+    pub id: Uuid,
+    pub ticket_number: String,
+    pub title: String,
+    pub description: String,
+
+    // Relasi nested
+    pub status: TicketStatusInfo,
+    pub priority: TicketPriorityInfo,
+    pub category: TicketCategoryInfo,
+    pub reporter: TicketReporterInfo,
+    pub technician: Option<TicketTechnicianInfo>,
+    pub department: Option<TicketDepartmentInfo>,
+    pub asset: Option<TicketAssetInfo>,
+
+    // Snapshot SLA & Metrik
+    pub sla_duration_minutes: i32,
+    pub sla_deadline: Option<DateTime<Utc>>,
+    pub sla_breached: bool,
+    pub sla_status: String,
+    pub sla_remaining_minutes: Option<i64>,
+
+    // Waktu penyelesaian
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub closed_at: Option<DateTime<Utc>>,
+
+    // Interaksi
+    pub comments_count: i64,
+    pub attachments_count: i64,
+
+    // Ability dinamis
+    pub available_actions: Vec<String>,
+    pub editable_fields: Vec<String>,
+
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketStatusInfo {
+    pub id: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketPriorityInfo {
+    pub id: i32,
+    pub name: String,
+    pub sla_minutes: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketCategoryInfo {
+    pub id: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketReporterInfo {
+    pub id: Uuid,
+    pub full_name: String,
+    pub department: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketTechnicianInfo {
+    pub id: Uuid,
+    pub full_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketDepartmentInfo {
+    pub id: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketAssetInfo {
+    pub id: Uuid,
+    pub asset_tag: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+pub struct CreateTicketRequest {
+    #[validate(custom(function = "validate_title_ticket"))]
+    pub title: String,
+    #[validate(custom(function = "validate_desc_ticket"))]
+    pub description: String,
+    pub category_id: i32,
+    pub priority_id: i32,
+    pub asset_id: Option<Uuid>,
+}
+
+fn validate_title_ticket(title: &str) -> Result<(), ValidationError> {
+    let trimmed = title.trim();
+
+    if trimmed.is_empty() {
+        let mut err = ValidationError::new("name");
+        err.message = Some("Judul tiket wajib diisi.".into());
+        return Err(err);
+    }
+
+    if trimmed.chars().count() > 200 {
+        let mut err = ValidationError::new("name");
+        err.message = Some("Judul tiket tidak boleh lebih dari 200 karakter.".into());
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn validate_desc_ticket(desc: &str) -> Result<(), ValidationError> {
+    let trimmed = desc.trim();
+
+    if trimmed.is_empty() {
+        let mut err = ValidationError::new("description");
+        err.message = Some("Deskripsi wajib diisi.".into());
+        return Err(err);
+    }
+
+    Ok(())
+}

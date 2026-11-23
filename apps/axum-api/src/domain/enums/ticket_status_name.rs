@@ -7,11 +7,11 @@ use strum::IntoStaticStr;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sqlx(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TicketStatusName {
-    Open,
-    Assigned,
-    InProgress,
-    Resolved,
-    Closed,
+    Open = 1,
+    Assigned = 2,
+    InProgress = 3,
+    Resolved = 4,
+    Closed = 5,
 }
 
 impl TryFrom<i32> for TicketStatusName {
@@ -43,7 +43,7 @@ impl From<TicketStatusName> for i32 {
 
 impl TicketStatusName {
     pub fn id(self) -> i32 {
-        self as i32
+        self.into()
     }
 
     pub fn from_id(id: i32) -> Result<Self, AppError> {

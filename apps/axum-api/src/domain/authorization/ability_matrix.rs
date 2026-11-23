@@ -467,6 +467,11 @@ impl AbilityMatrix {
                 return true;
             }
         }
+        for (ab, roles) in Self::POLICY_ABILITES {
+            if *ab == ability && roles.contains(&role) {
+                return true;
+            }
+        }
         false
     }
 

@@ -5,7 +5,7 @@ use sqlx::PgConnection;
 
 use crate::{
     common::AppError,
-    domain::models::{CategoryReferences, TicketCategoryWithParent},
+    domain::models::{CategoryReferences, TicketCategory, TicketCategoryWithParent},
 };
 
 #[async_trait]
@@ -32,6 +32,7 @@ pub trait TicketCategoryRepo: Send + Sync {
     ) -> Result<TicketCategoryWithParent, AppError>;
     async fn get_reference_counts(&self, id: i32) -> Result<CategoryReferences, AppError>;
     async fn soft_delete(&self, conn: &mut PgConnection, id: i32) -> Result<(), AppError>;
+    async fn find_category_by_id(&self, id: i32) -> Result<Option<TicketCategory>, AppError>;
 }
 
 pub type DynTicketCategoryRepo = Arc<dyn TicketCategoryRepo>;

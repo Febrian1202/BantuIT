@@ -233,6 +233,24 @@ pub async fn reset_test_database(pool: &PgPool) {
         DELETE FROM employee_profiles;
         DELETE FROM users;
 
+        INSERT INTO roles (id, name, description) VALUES
+            (1, 'administrator', 'Akses penuh seluruh sistem'),
+            (2, 'manager', 'Akses manajemen dan laporan'),
+            (3, 'technician', 'Penyelesai tiket teknis'),
+            (4, 'employee', 'Karyawan pemohon tiket')
+        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description;
+        SELECT setval('roles_id_seq', (SELECT COALESCE(MAX(id), 1) FROM roles));
+
+        INSERT INTO ticket_statuses (id, name, description, is_closed, is_final) VALUES
+            (1, 'OPEN', 'Tiket baru, belum ada teknisi', FALSE, FALSE),
+            (2, 'ASSIGNED', 'Tiket telah ditugaskan ke teknisi', FALSE, FALSE),
+            (3, 'IN_PROGRESS', 'Tiket sedang dikerjakan', FALSE, FALSE),
+            (4, 'RESOLVED', 'Tiket selesai dikerjakan, menunggu konfirmasi', TRUE, FALSE),
+            (5, 'CLOSED', 'Tiket selesai dan terkonfirmasi (final)', TRUE, TRUE)
+        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, is_closed = EXCLUDED.is_closed, is_final = EXCLUDED.is_final;
+        SELECT setval('ticket_statuses_id_seq', (SELECT COALESCE(MAX(id), 1) FROM ticket_statuses));
+
+
         DELETE FROM ticket_categories WHERE id > 5;
         UPDATE ticket_categories SET deleted_at = NULL WHERE id <= 5;
         INSERT INTO ticket_categories (id, name, description) VALUES
@@ -255,6 +273,7 @@ pub async fn reset_test_database(pool: &PgPool) {
         DELETE FROM knowledge_categories WHERE id > 5;
         UPDATE knowledge_categories SET deleted_at = NULL WHERE id <= 5;
         SELECT setval('knowledge_categories_id_seq', (SELECT COALESCE(MAX(id), 1) FROM knowledge_categories));
+        SELECT setval('ticket_number_seq', 1, false);
     "#;
 
     sqlx::raw_sql(reset_query)
@@ -262,3 +281,51 @@ pub async fn reset_test_database(pool: &PgPool) {
         .await
         .expect("Gagal mereset database pengujian ke kondisi bersih");
 }
+
+/// Helper untuk menyisipkan asset test ke dalam database
+pub async fn insert_test_asset(
+    pool: &PgPool,
+    name: &str,
+    status: &str,
+) -> (Uuid, String) {
+    let asset_id = Uuid::now_v7();
+    let asset_tag = format!("AST-{}", &Uuid::new_v4().simple().to_string()[..8]);
+
+    sqlx::query(
+        r#"
+        INSERT INTO assets (id, asset_tag, name, category, status, created_at, updated_at)
+        VALUES ($1, $2, $3, 'Laptop', $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        "#,
+    )
+    .bind(asset_id)
+    .bind(&asset_tag)
+    .bind(name)
+    .bind(status)
+    .execute(pool)
+    .await
+    .expect("Gagal menyisipkan test asset");
+
+    (asset_id, asset_tag)
+}
+
+/// Helper untuk menyisipkan penugasan asset test ke user
+pub async fn assign_test_asset(
+    pool: &PgPool,
+    asset_id: Uuid,
+    user_id: Uuid,
+) {
+    let assignment_id = Uuid::now_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO asset_assignments (id, asset_id, user_id, assigned_at, created_at, updated_at)
+        VALUES ($1, $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        "#,
+    )
+    .bind(assignment_id)
+    .bind(asset_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("Gagal menyisipkan test asset assignment");
+}
+

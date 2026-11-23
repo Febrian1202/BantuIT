@@ -15,6 +15,7 @@ use crate::interface::{
         },
         auth::{login, logout, show, update, update_password},
         health_check,
+        ticket::create_ticket,
     },
     middleware::{create_trace_layer, ensure_password_checked, rate_limit_api, rate_limit_login},
 };
@@ -34,6 +35,7 @@ pub fn create_router(state: AppState) -> Router {
         .merge(ticket_category_routes())
         .merge(ticket_priority_routes())
         .merge(department_routes())
+        .merge(ticket_routes())
         .layer(from_fn_with_state(state.clone(), ensure_password_checked));
 
     let api_routes = Router::new()
@@ -85,4 +87,8 @@ fn department_routes() -> Router<AppState> {
                 .put(update_department)
                 .delete(delete_department),
         )
+}
+
+fn ticket_routes() -> Router<AppState> {
+    Router::new().route("/tickets", post(create_ticket))
 }

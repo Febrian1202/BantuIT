@@ -1,7 +1,7 @@
 use bantuit::application::dtos::{
     CreateDepartmentRequest, CreateTicketCategoryRequest, CreateTicketPriorityRequest,
-    LoginRequest, UpdateDepartmentRequest, UpdatePasswordRequest, UpdateProfileRequest,
-    UpdateTicketCategoryRequest, UpdateTicketPriorityRequest,
+    CreateTicketRequest, LoginRequest, UpdateDepartmentRequest, UpdatePasswordRequest,
+    UpdateProfileRequest, UpdateTicketCategoryRequest, UpdateTicketPriorityRequest,
 };
 use validator::Validate;
 
@@ -400,3 +400,70 @@ fn test_update_department_request_fails_on_empty_or_excessive_fields() {
     };
     assert!(long_desc.validate().is_err());
 }
+
+#[test]
+fn test_create_ticket_request_validation_success() {
+    let req = CreateTicketRequest {
+        title: "Laptop mati total".to_string(),
+        description: "Tidak bisa dinyalakan setelah update".to_string(),
+        category_id: 1,
+        priority_id: 1,
+        asset_id: None,
+    };
+    assert!(req.validate().is_ok());
+}
+
+#[test]
+fn test_create_ticket_request_fails_on_empty_or_whitespace_title() {
+    let empty_title = CreateTicketRequest {
+        title: "".to_string(),
+        description: "Valid description".to_string(),
+        category_id: 1,
+        priority_id: 1,
+        asset_id: None,
+    };
+    assert!(empty_title.validate().is_err());
+
+    let spaces_title = CreateTicketRequest {
+        title: "   \t\n  ".to_string(),
+        description: "Valid description".to_string(),
+        category_id: 1,
+        priority_id: 1,
+        asset_id: None,
+    };
+    assert!(spaces_title.validate().is_err());
+}
+
+#[test]
+fn test_create_ticket_request_fails_on_title_exceeding_200_chars() {
+    let long_title = CreateTicketRequest {
+        title: "T".repeat(201),
+        description: "Valid description".to_string(),
+        category_id: 1,
+        priority_id: 1,
+        asset_id: None,
+    };
+    assert!(long_title.validate().is_err());
+}
+
+#[test]
+fn test_create_ticket_request_fails_on_empty_or_whitespace_description() {
+    let empty_desc = CreateTicketRequest {
+        title: "Valid Title".to_string(),
+        description: "".to_string(),
+        category_id: 1,
+        priority_id: 1,
+        asset_id: None,
+    };
+    assert!(empty_desc.validate().is_err());
+
+    let spaces_desc = CreateTicketRequest {
+        title: "Valid Title".to_string(),
+        description: "   \n\t  ".to_string(),
+        category_id: 1,
+        priority_id: 1,
+        asset_id: None,
+    };
+    assert!(spaces_desc.validate().is_err());
+}
+

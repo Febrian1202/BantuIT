@@ -1,10 +1,13 @@
 use async_trait::async_trait;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, query_file_as, query_file_scalar};
 use uuid::Uuid;
 
 use crate::{
     common::AppError,
-    domain::{models::Ticket, repositories::ticket::TicketRepo},
+    domain::{
+        models::{Ticket, ticket::CreateTicketRow},
+        repositories::ticket::TicketRepo,
+    },
 };
 
 #[derive(Clone)]
@@ -27,5 +30,40 @@ impl TicketRepo for TicketRepository {
             .ok_or(AppError::NotFound)?;
 
         Ok(ticket)
+    }
+
+    async fn create_ticket(
+        &self,
+        conn: &mut PgConnection,
+        data: CreateTicketRow,
+    ) -> Result<Ticket, AppError> {
+        let inserted_ticket = query_file_as!(
+            Ticket,
+            "./src/sql/ticket/create_ticket.sql",
+            data.id,
+            data.title,
+            data.ticket_number,
+            data.description,
+            data.category_id,
+            data.priority_id,
+            data.status_id,
+            data.reporter_id,
+            data.department_id,
+            data.asset_id,
+            data.sla_duration_minutes,
+            data.sla_deadline,
+            data.now,
+        )
+        .fetch_one(conn)
+        .await?;
+
+        Ok(inserted_ticket)
+    }
+
+    async fn get_next_ticket_number(&self, conn: &mut PgConnection) -> Result<i64, AppError> {
+        let nextval = query_file_scalar!("./src/sql/ticket/get_next_val_ticket_number.sql")
+            .fetch_one(conn)
+            .await?;
+        Ok(nextval)
     }
 }
