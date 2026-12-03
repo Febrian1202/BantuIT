@@ -551,3 +551,527 @@ async fn test_create_ticket_sequential_numbering() {
     deduped.dedup();
     assert_eq!(deduped.len(), 5, "Nomor tiket tidak boleh ada yang terduplikasi");
 }
+
+#[tokio::test]
+async fn test_show_ticket_unauthenticated_returns_401() {
+    let (_state, app) = setup_test_app().await;
+    let random_id = Uuid::now_v7();
+
+    let request = Request::builder()
+        .uri(format!("/api/tickets/{random_id}"))
+        .method("GET")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_show_ticket_blocked_if_user_must_change_password() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Employee,
+        true,
+        UserStatus::Active,
+    )
+    .await;
+
+    let request = Request::builder()
+        .uri(format!("/api/tickets/{}", Uuid::now_v7()))
+        .method("GET")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let json = response_json(response).await;
+    assert_eq!(json["success"], false);
+    assert_eq!(json["message"], "Password change required.");
+}
+
+#[tokio::test]
+async fn test_show_ticket_invalid_uuid_returns_400_and_not_found_returns_404() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Employee,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    // 1. Format UUID tidak valid -> 400
+    let req_bad = Request::builder()
+        .uri("/api/tickets/bukan-uuid")
+        .method("GET")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+
+    let res_bad = app.clone().oneshot(req_bad).await.unwrap();
+    assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
+
+    // 2. UUID valid tetapi tidak ada di DB -> 404
+    let req_not_found = Request::builder()
+        .uri(format!("/api/tickets/{}", Uuid::now_v7()))
+        .method("GET")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+
+    let res_not_found = app.oneshot(req_not_found).await.unwrap();
+    assert_eq!(res_not_found.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_show_ticket_employee_can_view_own_ticket_and_gets_404_for_others() {
+    let (state, app) = setup_test_app().await;
+
+    let (employee_a, token_a, _) = insert_test_user(
+        &state.pool,
+        RoleName::Employee,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+    let (_employee_b, token_b, _) = insert_test_user(
+        &state.pool,
+        RoleName::Employee,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    // Employee A membuat tiket
+    let create_req = Request::builder()
+        .uri("/api/tickets")
+        .method("POST")
+        .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "title": "Printer Macet",
+                "description": "Kertas tersangkut di tray 2",
+                "category_id": 1,
+                "priority_id": 2
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let create_res = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let create_json = response_json(create_res).await;
+    let ticket_id = create_json["data"]["id"].as_str().unwrap();
+
+    // Employee A melihat tiketnya sendiri -> 200 OK
+    let show_a = Request::builder()
+        .uri(format!("/api/tickets/{ticket_id}"))
+        .method("GET")
+        .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+        .body(Body::empty())
+        .unwrap();
+
+    let res_a = app.clone().oneshot(show_a).await.unwrap();
+    assert_eq!(res_a.status(), StatusCode::OK);
+    let json_a = response_json(res_a).await;
+    assert_eq!(json_a["success"], true);
+    assert_eq!(json_a["message"], "Ticket retrieved successfully.");
+    assert_eq!(json_a["data"]["id"], ticket_id);
+    assert_eq!(json_a["data"]["reporter"]["id"], employee_a.id.to_string());
+    assert_eq!(json_a["data"]["status"]["name"], "OPEN");
+    assert_eq!(json_a["data"]["sla_status"], "on_track");
+
+    // Employee B mencoba melihat tiket Employee A -> 404 Not Found (anti ID enumeration)
+    let show_b = Request::builder()
+        .uri(format!("/api/tickets/{ticket_id}"))
+        .method("GET")
+        .header(header::AUTHORIZATION, format!("Bearer {token_b}"))
+        .body(Body::empty())
+        .unwrap();
+
+    let res_b = app.oneshot(show_b).await.unwrap();
+    assert_eq!(res_b.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_show_ticket_privileged_roles_can_view_any_ticket() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, emp_token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Employee,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+    let (_tech, tech_token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Technician,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+    let (_manager, mgr_token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Manager,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+    let (_admin, admin_token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Administrator,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    let create_req = Request::builder()
+        .uri("/api/tickets")
+        .method("POST")
+        .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "title": "VPN Error",
+                "description": "Tidak bisa konek VPN kantor",
+                "category_id": 3,
+                "priority_id": 1
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let create_res = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let ticket_id = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Technician melihat tiket OPEN -> 200 OK & available_actions = ["start"]
+    let res_tech = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {tech_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_tech.status(), StatusCode::OK);
+    let json_tech = response_json(res_tech).await;
+    assert_eq!(json_tech["data"]["available_actions"], json!(["start"]));
+    assert_eq!(
+        json_tech["data"]["editable_fields"],
+        json!(["title", "description", "category_id"])
+    );
+
+    // Manager melihat tiket OPEN -> 200 OK & available_actions lengkap
+    let res_mgr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_mgr.status(), StatusCode::OK);
+    let json_mgr = response_json(res_mgr).await;
+    assert_eq!(
+        json_mgr["data"]["available_actions"],
+        json!(["assign", "cancel", "change_priority", "comment", "attach", "edit"])
+    );
+
+    // Admin melihat tiket OPEN -> 200 OK
+    let res_admin = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_admin.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_show_ticket_includes_soft_deleted_asset_with_deleted_flag() {
+    let (state, app) = setup_test_app().await;
+
+    let (employee, token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Employee,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    let (asset_id, asset_tag) = insert_test_asset(&state.pool, "Dell Latitude", "assigned").await;
+    assign_test_asset(&state.pool, asset_id, employee.id).await;
+
+    let create_req = Request::builder()
+        .uri("/api/tickets")
+        .method("POST")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "title": "Layar Flicker",
+                "description": "Layar berkedip saat baterai lemah",
+                "category_id": 1,
+                "priority_id": 2,
+                "asset_id": asset_id
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let create_res = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let ticket_id = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Saat asset aktif: key "deleted" tidak disertakan
+    let res_active = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_active.status(), StatusCode::OK);
+    let json_active = response_json(res_active).await;
+    assert_eq!(json_active["data"]["asset"]["asset_tag"], asset_tag);
+    assert!(json_active["data"]["asset"].get("deleted").is_none());
+
+    // Soft-delete asset -> detail tiket tetap 200 OK dengan asset.deleted == true (BR-015)
+    sqlx::query("UPDATE assets SET deleted_at = NOW() WHERE id = $1")
+        .bind(asset_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let res_deleted = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_deleted.status(), StatusCode::OK);
+    let json_deleted = response_json(res_deleted).await;
+    assert_eq!(json_deleted["data"]["asset"]["id"], asset_id.to_string());
+    assert_eq!(json_deleted["data"]["asset"]["deleted"], true);
+}
+
+#[tokio::test]
+async fn test_show_ticket_resolved_stays_on_track_and_closed_has_empty_actions() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, emp_token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Employee,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+    let (_manager, mgr_token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Manager,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    let create_req = Request::builder()
+        .uri("/api/tickets")
+        .method("POST")
+        .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "title": "Monitor Mati",
+                "description": "Tidak ada sinyal HDMI",
+                "category_id": 1,
+                "priority_id": 2
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let create_res = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let ticket_id: Uuid = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Simulasikan tiket RESOLVED tepat waktu sebelum deadline, lalu waktu sekarang sudah lewat deadline
+    sqlx::query(
+        "UPDATE tickets SET status_id = 4, resolved_at = NOW(), closed_at = NULL, sla_deadline = NOW() - INTERVAL '1 hour', sla_breached = FALSE WHERE id = $1",
+    )
+    .bind(ticket_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let res_resolved = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_resolved.status(), StatusCode::OK);
+    let json_resolved = response_json(res_resolved).await;
+    assert_eq!(json_resolved["data"]["status"]["name"], "RESOLVED");
+    assert_eq!(json_resolved["data"]["sla_status"], "on_track");
+    assert!(json_resolved["data"]["sla_remaining_minutes"].is_null());
+    assert_eq!(
+        json_resolved["data"]["available_actions"],
+        json!(["close", "reopen", "comment", "attach", "edit"])
+    );
+
+    // Simulasikan tiket CLOSED -> available_actions & editable_fields wajib kosong
+    sqlx::query("UPDATE tickets SET status_id = 5, closed_at = NOW() WHERE id = $1")
+        .bind(ticket_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let res_closed = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_closed.status(), StatusCode::OK);
+    let json_closed = response_json(res_closed).await;
+    assert_eq!(json_closed["data"]["status"]["name"], "CLOSED");
+    assert_eq!(json_closed["data"]["available_actions"], json!([]));
+    assert_eq!(json_closed["data"]["editable_fields"], json!([]));
+}
+
+#[tokio::test]
+async fn test_show_ticket_counts_active_comments_and_attachments() {
+    let (state, app) = setup_test_app().await;
+
+    let (employee, token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Employee,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    let create_req = Request::builder()
+        .uri("/api/tickets")
+        .method("POST")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "title": "Butuh Akses Git",
+                "description": "Mohon tambahkan akses ke repo internal",
+                "category_id": 4,
+                "priority_id": 3
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let create_res = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let ticket_id: Uuid = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Sisipkan 1 komentar aktif, 1 komentar soft-deleted, dan 1 attachment
+    sqlx::query(
+        "INSERT INTO ticket_comments (id, ticket_id, user_id, body) VALUES ($1, $2, $3, 'Komentar aktif')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ticket_id)
+    .bind(employee.id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO ticket_comments (id, ticket_id, user_id, body, deleted_at) VALUES ($1, $2, $3, 'Komentar terhapus', NOW())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ticket_id)
+    .bind(employee.id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO ticket_attachments (id, ticket_id, uploaded_by, original_filename, stored_filename, mime_type, file_size, storage_path) VALUES ($1, $2, $3, 'bukti.png', 'abc.png', 'image/png', 1024, 'tickets/abc.png')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(ticket_id)
+    .bind(employee.id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json = response_json(res).await;
+    assert_eq!(json["data"]["comments_count"], 1);
+    assert_eq!(json["data"]["attachments_count"], 1);
+}

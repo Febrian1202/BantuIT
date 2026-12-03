@@ -27,7 +27,7 @@ pub use knowledge_article::KnowledgeArticle;
 pub use knowledge_category::KnowledgeCategory;
 pub use notification::Notification;
 pub use role::Role;
-pub use ticket::Ticket;
+pub use ticket::{CreateTicketRow, Ticket};
 pub use ticket_attachment::TicketAttachment;
 pub use ticket_category::{
     CategoryReferences, ParentCategory, TicketCategory, TicketCategoryWithParent,

@@ -8,6 +8,7 @@ use crate::{
         dtos::{
             CreateTicketRequest, TicketAssetInfo, TicketCategoryInfo, TicketDepartmentInfo,
             TicketPriorityInfo, TicketReporterInfo, TicketResponse, TicketStatusInfo,
+            TicketTechnicianInfo,
         },
         services::{
             audit::{AuditEntry, AuditLogger},
@@ -20,37 +21,64 @@ use crate::{
         enums::{
             AssetStatus::{Lost, Retired},
             AuditAction::Create,
-            AuditModule, TicketActor,
+            AuditModule,
+            TicketActor::{self},
             TicketStatusName::{self, Open},
         },
         models::{
-            Asset, Department, Ticket, TicketCategory, TicketPriority, User,
-            ticket::CreateTicketRow,
+            Asset, CreateTicketRow, Department, Ticket, TicketCategory, TicketCategoryWithParent,
+            TicketPriority, User,
         },
         repositories::{
             asset::{DynAssetAssignmentRepo, DynAssetRepo},
             department::DynDepartmentRepo,
             ticket::{
-                DynTicketCategoryRepo,
-                DynTicketHistoryRepo,
-                DynTicketPriorityRepo,
-                DynTicketRepo,
-                // DynTicketStatusRepo,
+                DynTicketAttachmentRepo, DynTicketCategoryRepo, DynTicketCommentRepo,
+                DynTicketHistoryRepo, DynTicketPriorityRepo, DynTicketRepo,
             },
+            user::DynUserRepo,
         },
     },
     interface::extractors::ClientInfo,
 };
 
 #[derive(Clone)]
-pub struct TicketService {
+pub struct TicketRepo {
     ticket_repo: DynTicketRepo,
     category_repo: DynTicketCategoryRepo,
     priority_repo: DynTicketPriorityRepo,
+    attachment_repo: DynTicketAttachmentRepo,
+    comment_repo: DynTicketCommentRepo,
+    history_repo: DynTicketHistoryRepo,
+}
+
+impl TicketRepo {
+    pub fn new(
+        ticket_repo: DynTicketRepo,
+        category_repo: DynTicketCategoryRepo,
+        priority_repo: DynTicketPriorityRepo,
+        attachment_repo: DynTicketAttachmentRepo,
+        comment_repo: DynTicketCommentRepo,
+        history_repo: DynTicketHistoryRepo,
+    ) -> Self {
+        Self {
+            ticket_repo,
+            category_repo,
+            priority_repo,
+            attachment_repo,
+            comment_repo,
+            history_repo,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TicketService {
+    ticket: TicketRepo,
     asset_repo: DynAssetRepo,
     assignment_repo: DynAssetAssignmentRepo,
     // status_repo: DynTicketStatusRepo,
-    history_repo: DynTicketHistoryRepo,
+    user_repo: DynUserRepo,
     department_repo: DynDepartmentRepo,
     audit_logger: AuditLogger,
     pool: PgPool,
@@ -58,25 +86,21 @@ pub struct TicketService {
 
 impl TicketService {
     pub fn new(
-        ticket_repo: DynTicketRepo,
-        category_repo: DynTicketCategoryRepo,
-        priority_repo: DynTicketPriorityRepo,
+        ticket: TicketRepo,
         asset_repo: DynAssetRepo,
         assignment_repo: DynAssetAssignmentRepo,
         // status_repo: DynTicketStatusRepo,
-        history_repo: DynTicketHistoryRepo,
+        user_repo: DynUserRepo,
         department_repo: DynDepartmentRepo,
         audit_logger: AuditLogger,
         pool: PgPool,
     ) -> Self {
         Self {
-            ticket_repo,
-            category_repo,
-            priority_repo,
+            ticket,
             asset_repo,
             assignment_repo,
             // status_repo,
-            history_repo,
+            user_repo,
             department_repo,
             audit_logger,
             pool,
@@ -84,7 +108,7 @@ impl TicketService {
     }
 
     pub async fn get_by_id(&self, id: Uuid) -> Result<Ticket, AppError> {
-        self.ticket_repo.find_by_id(id).await
+        self.ticket.ticket_repo.find_by_id(id).await
     }
 
     pub async fn create_ticket(
@@ -94,7 +118,7 @@ impl TicketService {
         client: ClientInfo,
     ) -> Result<TicketResponse, AppError> {
         let (category, priority, asset, department) = self
-            .resolve_relations(
+            .validate_and_resolve_inputs(
                 &actor.id,
                 data.category_id,
                 data.priority_id,
@@ -107,7 +131,11 @@ impl TicketService {
 
         let now = Utc::now();
 
-        let next_val = self.ticket_repo.get_next_ticket_number(&mut tx).await?;
+        let next_val = self
+            .ticket
+            .ticket_repo
+            .get_next_ticket_number(&mut tx)
+            .await?;
         let ticket_number = format!("TCK-{:04}", next_val);
 
         let sla_deadline = SlaService::calculate_deadline(now, priority.sla_minutes);
@@ -117,6 +145,7 @@ impl TicketService {
             SlaService::remaining_minutes(Some(sla_deadline), None, None, now);
 
         let inserted_ticket = self
+            .ticket
             .ticket_repo
             .create_ticket(
                 &mut tx,
@@ -138,7 +167,8 @@ impl TicketService {
             )
             .await?;
 
-        self.history_repo
+        self.ticket
+            .history_repo
             .create_history(
                 &mut tx,
                 inserted_ticket.id,
@@ -167,8 +197,8 @@ impl TicketService {
             )
             .await?;
 
-        let available_actions = self.resolve_available_actions(&inserted_ticket, &actor);
-        let editable_fields = self.resolve_editable_fields(&inserted_ticket, &actor);
+        let available_actions = self.resolve_available_actions(&inserted_ticket, &actor)?;
+        let editable_fields = self.resolve_editable_fields(&inserted_ticket, &actor)?;
 
         let response = TicketResponse {
             id: inserted_ticket.id,
@@ -225,7 +255,201 @@ impl TicketService {
         Ok(response)
     }
 
+    pub async fn show_ticket(
+        &self,
+        ticket: Ticket,
+        actor: User,
+    ) -> Result<TicketResponse, AppError> {
+        let (
+            category,
+            priority,
+            asset,
+            department,
+            reporter,
+            technician,
+            attachments_count,
+            comments_count,
+        ) = self.resolve_relations(&ticket).await?;
+
+        let now = Utc::now();
+        let status = TicketStatusName::from_id(ticket.status_id)?;
+
+        let sla_status = SlaService::resolve_sla_status(
+            ticket.sla_breached,
+            ticket.sla_deadline,
+            status.is_closed(),
+            now,
+        );
+
+        let sla_remaining_minutes = SlaService::remaining_minutes(
+            ticket.sla_deadline,
+            ticket.resolved_at,
+            ticket.closed_at,
+            now,
+        );
+
+        let available_actions = self.resolve_available_actions(&ticket, &actor)?;
+        let editable_fields = self.resolve_editable_fields(&ticket, &actor)?;
+
+        let response = TicketResponse {
+            id: ticket.id,
+            ticket_number: ticket.ticket_number,
+            department: department.as_ref().map(|d| TicketDepartmentInfo {
+                id: d.id,
+                name: d.name.clone(),
+            }),
+            asset: asset.map(|a| TicketAssetInfo {
+                id: a.id,
+                asset_tag: a.asset_tag,
+                name: a.name,
+                deleted: if a.deleted_at.is_some() {
+                    Some(true)
+                } else {
+                    None
+                },
+            }),
+            priority: TicketPriorityInfo {
+                id: priority.id,
+                name: priority.name,
+                sla_minutes: priority.sla_minutes,
+            },
+            category: TicketCategoryInfo {
+                id: category.id,
+                name: category.name,
+            },
+            title: ticket.title,
+            status: TicketStatusInfo {
+                id: ticket.status_id,
+                name: TicketStatusName::from_id(ticket.status_id)?
+                    .label()
+                    .to_string(),
+            },
+            reporter: TicketReporterInfo {
+                id: reporter.id,
+                full_name: reporter.full_name,
+                department: department.map(|d| d.name),
+            },
+            attachments_count,
+            available_actions,
+            closed_at: ticket.closed_at,
+            comments_count,
+            description: ticket.description,
+            technician: technician.map(|t| TicketTechnicianInfo {
+                id: t.id,
+                full_name: t.full_name,
+            }),
+            sla_duration_minutes: ticket.sla_duration_minutes,
+            sla_deadline: ticket.sla_deadline,
+            sla_breached: ticket.sla_breached,
+            sla_status: sla_status.into(),
+            sla_remaining_minutes,
+            editable_fields,
+            resolved_at: ticket.resolved_at,
+            created_at: ticket.created_at,
+            updated_at: ticket.updated_at,
+        };
+
+        Ok(response)
+    }
+
     async fn resolve_relations(
+        &self,
+        ticket: &Ticket,
+    ) -> Result<
+        (
+            TicketCategoryWithParent,
+            TicketPriority,
+            Option<Asset>,
+            Option<Department>,
+            User,
+            Option<User>,
+            i64,
+            i64,
+        ),
+        AppError,
+    > {
+        let category_fut = async {
+            let category = self
+                .ticket
+                .category_repo
+                .get_category_by_id(ticket.category_id)
+                .await?;
+            Ok(category)
+        };
+
+        let priority_fut = async {
+            let priority = self
+                .ticket
+                .priority_repo
+                .get_priority_by_id(ticket.priority_id)
+                .await?;
+            Ok(priority)
+        };
+
+        let asset_fut = async {
+            let Some(id) = ticket.asset_id else {
+                return Ok(None);
+            };
+
+            let asset = self.asset_repo.get_asset_by_id_with_trashed(id).await?;
+            Ok(Some(asset))
+        };
+
+        let department_fut = async {
+            let Some(id) = ticket.department_id else {
+                return Ok(None);
+            };
+
+            let department = self.department_repo.get_department_by_id(id).await?;
+
+            Ok(Some(department))
+        };
+
+        let reporter_fut = async {
+            let reporter = self.user_repo.get_user_by_id(ticket.reporter_id).await?;
+
+            Ok(reporter)
+        };
+
+        let technician_fut = async {
+            let Some(technician_id) = ticket.technician_id else {
+                return Ok(None);
+            };
+            let technician = self.user_repo.get_user_by_id(technician_id).await?;
+            Ok(Some(technician))
+        };
+
+        let attachments_count_fut = async {
+            let count = self
+                .ticket
+                .attachment_repo
+                .count_attachment_by_ticket_id(&ticket.id)
+                .await?;
+            Ok(count)
+        };
+
+        let comments_count_fut = async {
+            let count = self
+                .ticket
+                .comment_repo
+                .count_comment_by_ticket_id(&ticket.id)
+                .await?;
+            Ok(count)
+        };
+
+        tokio::try_join!(
+            category_fut,
+            priority_fut,
+            asset_fut,
+            department_fut,
+            reporter_fut,
+            technician_fut,
+            attachments_count_fut,
+            comments_count_fut
+        )
+    }
+
+    async fn validate_and_resolve_inputs(
         &self,
         user_id: &Uuid,
         category_id: i32,
@@ -243,6 +467,7 @@ impl TicketService {
     > {
         let category_fut = async {
             let category = self
+                .ticket
                 .category_repo
                 .find_category_by_id(category_id)
                 .await?
@@ -254,6 +479,7 @@ impl TicketService {
 
         let priority_fut = async {
             let priority = self
+                .ticket
                 .priority_repo
                 .find_priority_by_id(priority_id)
                 .await?
@@ -304,45 +530,123 @@ impl TicketService {
         tokio::try_join!(category_fut, priority_fut, asset_fut, department_fut)
     }
 
-    fn resolve_available_actions(&self, ticket: &Ticket, actor: &User) -> Vec<String> {
+    fn resolve_available_actions(
+        &self,
+        ticket: &Ticket,
+        actor: &User,
+    ) -> Result<Vec<String>, AppError> {
+        let status = TicketStatusName::from_id(ticket.status_id)?;
+        if status.is_final() {
+            return Ok(vec![]);
+        }
+
         let actors = resolve_ticket_actors(ticket, actor);
+        if actors.is_empty() {
+            return Ok(vec![]);
+        }
 
         let is_admin_or_manager =
             actors.contains(&TicketActor::Admin) || actors.contains(&TicketActor::Manager);
-        let is_technician = actors.contains(&TicketActor::Technician)
-            || actors.contains(&TicketActor::AnyTechnician);
+        let is_tech_holder = actors.contains(&TicketActor::Technician);
+        let is_other_tech = actors.contains(&TicketActor::AnyTechnician) && !is_tech_holder;
         let is_reporter = actors.contains(&TicketActor::Reporter);
 
-        let actions = if is_admin_or_manager {
-            vec![
-                "assign",
-                "cancel",
-                "change_priority",
-                "comment",
-                "attach",
-                "edit",
-            ]
-        } else if is_technician {
-            vec!["start"]
-        } else if is_reporter {
-            vec!["comment", "attach", "edit"]
-        } else {
-            vec![]
+        let actions = match status {
+            TicketStatusName::Open => {
+                if is_admin_or_manager {
+                    vec![
+                        "assign",
+                        "cancel",
+                        "change_priority",
+                        "comment",
+                        "attach",
+                        "edit",
+                    ]
+                } else if is_other_tech {
+                    vec!["start"]
+                } else if is_reporter {
+                    vec!["comment", "attach", "edit"]
+                } else {
+                    vec![]
+                }
+            }
+            TicketStatusName::Assigned => {
+                if is_admin_or_manager {
+                    vec![
+                        "assign",
+                        "unassign",
+                        "cancel",
+                        "change_priority",
+                        "comment",
+                        "attach",
+                        "edit",
+                    ]
+                } else if is_tech_holder {
+                    vec!["start", "change_priority", "comment", "attach", "edit"]
+                } else if is_reporter {
+                    vec!["comment", "attach", "edit"]
+                } else {
+                    vec![]
+                }
+            }
+            TicketStatusName::InProgress => {
+                if is_admin_or_manager {
+                    vec![
+                        "assign",
+                        "cancel",
+                        "change_priority",
+                        "comment",
+                        "attach",
+                        "edit",
+                    ]
+                } else if is_tech_holder {
+                    vec!["resolve", "change_priority", "comment", "attach", "edit"]
+                } else if is_reporter {
+                    vec!["comment", "attach", "edit"]
+                } else {
+                    vec![]
+                }
+            }
+            TicketStatusName::Resolved => {
+                if is_admin_or_manager {
+                    vec!["close", "reopen", "comment", "attach", "edit"]
+                } else if is_tech_holder {
+                    vec!["reopen", "comment", "attach", "edit"]
+                } else if is_reporter {
+                    vec!["close", "reopen", "comment", "attach", "edit"]
+                } else {
+                    vec![]
+                }
+            }
+            TicketStatusName::Closed => vec![],
         };
 
-        actions.into_iter().map(String::from).collect()
+        Ok(actions.into_iter().map(String::from).collect())
     }
 
-    fn resolve_editable_fields(&self, ticket: &Ticket, user: &User) -> Vec<String> {
+    fn resolve_editable_fields(
+        &self,
+        ticket: &Ticket,
+        user: &User,
+    ) -> Result<Vec<String>, AppError> {
+        let status = TicketStatusName::from_id(ticket.status_id)?;
+        if status.is_final() {
+            return Ok(vec![]);
+        }
+
         if user.role_name.is_admin()
             || user.role_name.is_manager()
             || user.role_name.is_technician()
         {
-            vec!["title".into(), "description".into(), "category_id".into()]
+            Ok(vec![
+                "title".into(),
+                "description".into(),
+                "category_id".into(),
+            ])
         } else if ticket.reporter_id == user.id {
-            vec!["title".into(), "description".into()]
+            Ok(vec!["title".into(), "description".into()])
         } else {
-            vec![]
+            Ok(vec![])
         }
     }
 }

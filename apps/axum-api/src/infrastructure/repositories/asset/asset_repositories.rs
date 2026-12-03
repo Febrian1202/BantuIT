@@ -4,11 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     common::AppError,
-    domain::{
-        enums::AssetStatus,
-        models::Asset,
-        repositories::asset::AssetRepo,
-    },
+    domain::{enums::AssetStatus, models::Asset, repositories::asset::AssetRepo},
 };
 
 pub struct AssetRepository {
@@ -42,6 +38,17 @@ impl AssetRepo for AssetRepository {
         let asset = query_file_as!(Asset, "./src/sql/asset/find_asset_by_id.sql", id)
             .fetch_optional(&self.pool)
             .await?;
+        Ok(asset)
+    }
+
+    async fn get_asset_by_id_with_trashed(&self, id: Uuid) -> Result<Asset, AppError> {
+        let asset = sqlx::query_file_as!(
+            Asset,
+            "./src/sql/asset/get_asset_by_id_with_trashed.sql",
+            id
+        )
+        .fetch_one(&self.pool)
+        .await?;
         Ok(asset)
     }
 }

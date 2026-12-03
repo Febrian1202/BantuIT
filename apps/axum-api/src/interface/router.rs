@@ -15,7 +15,7 @@ use crate::interface::{
         },
         auth::{login, logout, show, update, update_password},
         health_check,
-        ticket::create_ticket,
+        ticket::{create_ticket, show_ticket},
     },
     middleware::{create_trace_layer, ensure_password_checked, rate_limit_api, rate_limit_login},
 };
@@ -90,5 +90,7 @@ fn department_routes() -> Router<AppState> {
 }
 
 fn ticket_routes() -> Router<AppState> {
-    Router::new().route("/tickets", post(create_ticket))
+    Router::new()
+        .route("/tickets", post(create_ticket))
+        .route("/tickets/{id}", get(show_ticket))
 }
