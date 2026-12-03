@@ -1,5 +1,5 @@
 use chrono::Utc;
-use serde_json::to_value;
+use serde_json::{Map, Value::Object, json, to_value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -8,7 +8,7 @@ use crate::{
         dtos::{
             CreateTicketRequest, TicketAssetInfo, TicketCategoryInfo, TicketDepartmentInfo,
             TicketPriorityInfo, TicketReporterInfo, TicketResponse, TicketStatusInfo,
-            TicketTechnicianInfo,
+            TicketTechnicianInfo, UpdateTicketRequest,
         },
         services::{
             audit::{AuditEntry, AuditLogger},
@@ -20,8 +20,8 @@ use crate::{
         authorization::resolve_ticket_actors,
         enums::{
             AssetStatus::{Lost, Retired},
-            AuditAction::Create,
-            AuditModule,
+            AuditAction::{self, Create},
+            AuditModule, RoleName,
             TicketActor::{self},
             TicketStatusName::{self, Open},
         },
@@ -77,7 +77,6 @@ pub struct TicketService {
     ticket: TicketRepo,
     asset_repo: DynAssetRepo,
     assignment_repo: DynAssetAssignmentRepo,
-    // status_repo: DynTicketStatusRepo,
     user_repo: DynUserRepo,
     department_repo: DynDepartmentRepo,
     audit_logger: AuditLogger,
@@ -89,7 +88,6 @@ impl TicketService {
         ticket: TicketRepo,
         asset_repo: DynAssetRepo,
         assignment_repo: DynAssetAssignmentRepo,
-        // status_repo: DynTicketStatusRepo,
         user_repo: DynUserRepo,
         department_repo: DynDepartmentRepo,
         audit_logger: AuditLogger,
@@ -99,7 +97,6 @@ impl TicketService {
             ticket,
             asset_repo,
             assignment_repo,
-            // status_repo,
             user_repo,
             department_repo,
             audit_logger,
@@ -348,6 +345,164 @@ impl TicketService {
             created_at: ticket.created_at,
             updated_at: ticket.updated_at,
         };
+
+        Ok(response)
+    }
+
+    pub async fn update_ticket(
+        &self,
+        data: UpdateTicketRequest,
+        ticket: Ticket,
+        actor: User,
+        client: ClientInfo,
+    ) -> Result<TicketResponse, AppError> {
+        if TicketStatusName::from_id(ticket.status_id)?.is_final() {
+            return Err(AppError::ConflictTicketFinal);
+        }
+
+        let can_edit_category = actor.role_name.is_admin()
+            || actor
+                .role_name
+                .has_role(&[RoleName::Manager, RoleName::Technician]);
+
+        let mut new_category_name: Option<String> = None;
+        if let Some(cat_id) = data.category_id {
+            let cat = self
+                .ticket
+                .category_repo
+                .find_category_by_id(cat_id)
+                .await?
+                .ok_or_else(|| {
+                    AppError::validation_error("category_id", "Kategori yang dipilih tidak valid.")
+                })?;
+
+            if can_edit_category {
+                new_category_name = Some(cat.name);
+            }
+        }
+
+        let old_category_name = self
+            .ticket
+            .category_repo
+            .get_category_by_id(ticket.category_id)
+            .await?
+            .name;
+
+        let new_title = data.title.clone().unwrap_or_else(|| ticket.title.clone());
+        let new_description = data
+            .description
+            .clone()
+            .unwrap_or_else(|| ticket.description.clone());
+
+        let new_category_id = if can_edit_category {
+            data.category_id.unwrap_or(ticket.category_id)
+        } else {
+            ticket.category_id
+        };
+
+        // Begin transaction
+        let mut tx = self.pool.begin().await?;
+
+        // Updating ticket
+        let updated_ticket = self
+            .ticket
+            .ticket_repo
+            .update_ticket_by_id(
+                &mut tx,
+                ticket.id,
+                new_title.clone(),
+                new_description.clone(),
+                new_category_id,
+            )
+            .await?;
+
+        // Catat perubahan ticket ke ticket_history
+        if new_title != ticket.title {
+            self.ticket
+                .history_repo
+                .create_history(
+                    &mut tx,
+                    ticket.id,
+                    actor.id,
+                    "title".into(),
+                    Some(ticket.title.clone()),
+                    Some(new_title),
+                )
+                .await?;
+        }
+
+        if new_description != ticket.description {
+            self.ticket
+                .history_repo
+                .create_history(
+                    &mut tx,
+                    ticket.id,
+                    actor.id,
+                    "description".into(),
+                    Some(ticket.description.clone()),
+                    Some(new_description),
+                )
+                .await?;
+        }
+
+        if new_category_id != ticket.category_id {
+            self.ticket
+                .history_repo
+                .create_history(
+                    &mut tx,
+                    ticket.id,
+                    actor.id,
+                    "category_id".into(),
+                    Some(old_category_name),
+                    new_category_name,
+                )
+                .await?;
+        }
+
+        // Catat aksi ke audit_logger
+        let mut old_map = Map::new();
+        let mut new_map = Map::new();
+
+        if let Some(ref title) = data.title {
+            old_map.insert("title".into(), json!(ticket.title));
+            new_map.insert("title".into(), json!(title));
+        }
+
+        if let Some(ref desc) = data.description {
+            old_map.insert("description".into(), json!(ticket.description));
+            new_map.insert("description".into(), json!(desc));
+        }
+
+        if can_edit_category && data.category_id.is_some() {
+            old_map.insert("category_id".into(), json!(ticket.category_id));
+            new_map.insert("category_id".into(), json!(data.category_id));
+        }
+
+        let entry = AuditEntry {
+            module_id: ticket.id.to_string(),
+            description: Some(format!(
+                "Ticket #{} diperbarui.",
+                updated_ticket.ticket_number
+            )),
+            old_data: Some(Object(old_map)),
+            new_data: Some(Object(new_map)),
+        };
+
+        self.audit_logger
+            .log(
+                &mut tx,
+                actor.id,
+                AuditAction::Update,
+                AuditModule::Ticket,
+                entry,
+                client,
+            )
+            .await?;
+
+        // Commit transaction
+        tx.commit().await?;
+
+        let response = self.show_ticket(updated_ticket, actor).await?;
 
         Ok(response)
     }

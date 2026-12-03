@@ -19,6 +19,9 @@ pub enum AppError {
     #[error("Resource not found.")]
     NotFound,
 
+    #[error("This ticket is closed and cannot be edited.")]
+    ConflictTicketFinal,
+
     #[error("State conflict.")]
     StateConflict(String),
 
@@ -76,7 +79,8 @@ impl IntoResponse for AppError {
 
         let (status, message, errors) = match self {
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, default_message, None),
-            AppError::Forbidden => (StatusCode::FORBIDDEN, "Forbidden.".to_string(), None),
+            AppError::Forbidden => (StatusCode::FORBIDDEN, default_message, None),
+            AppError::ConflictTicketFinal => (StatusCode::FORBIDDEN, default_message, None),
             AppError::NotFound => (StatusCode::NOT_FOUND, default_message, None),
             AppError::StateConflict(msg) => (StatusCode::CONFLICT, msg, None),
             AppError::PasswordChangeRequired => (StatusCode::FORBIDDEN, default_message, None),

@@ -66,4 +66,26 @@ impl TicketRepo for TicketRepository {
             .await?;
         Ok(nextval)
     }
+
+    async fn update_ticket_by_id(
+        &self,
+        conn: &mut PgConnection,
+        ticket_id: Uuid,
+        title: String,
+        description: String,
+        category_id: i32,
+    ) -> Result<Ticket, AppError> {
+        let ticket = sqlx::query_file_as!(
+            Ticket,
+            "./src/sql/ticket/update_ticket_by_id.sql",
+            ticket_id,
+            title,
+            description,
+            category_id
+        )
+        .fetch_one(conn)
+        .await?;
+
+        Ok(ticket)
+    }
 }

@@ -1075,3 +1075,463 @@ async fn test_show_ticket_counts_active_comments_and_attachments() {
     assert_eq!(json["data"]["comments_count"], 1);
     assert_eq!(json["data"]["attachments_count"], 1);
 }
+
+#[tokio::test]
+async fn test_update_ticket_unauthenticated_returns_401() {
+    let (_state, app) = setup_test_app().await;
+    let random_id = Uuid::now_v7();
+
+    let request = Request::builder()
+        .uri(format!("/api/tickets/{random_id}"))
+        .method("PUT")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "title": "Updated" }).to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_update_ticket_blocked_if_user_must_change_password() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, true, UserStatus::Active).await;
+
+    let request = Request::builder()
+        .uri(format!("/api/tickets/{}", Uuid::now_v7()))
+        .method("PUT")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "title": "Updated" }).to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_update_ticket_other_employee_returns_404() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee_a, token_a, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (_employee_b, token_b, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Tiket A",
+                        "description": "Deskripsi A",
+                        "category_id": 1,
+                        "priority_id": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let ticket_id = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let res_b = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("PUT")
+                .header(header::AUTHORIZATION, format!("Bearer {token_b}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "title": "Dibajak B" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_b.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_update_ticket_employee_updates_title_description_and_ignores_category_id() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Judul Awal",
+                        "description": "Deskripsi Awal",
+                        "category_id": 1,
+                        "priority_id": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created_json = response_json(create_res).await;
+    let ticket_id: Uuid = created_json["data"]["id"].as_str().unwrap().parse().unwrap();
+    let ticket_number = created_json["data"]["ticket_number"].as_str().unwrap();
+
+    // Employee mencoba update title, description, DAN category_id=2
+    let update_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("PUT")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Updated Title",
+                        "description": "Updated Description",
+                        "category_id": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(update_res.status(), StatusCode::OK);
+    let update_json = response_json(update_res).await;
+    assert_eq!(update_json["success"], true);
+    assert_eq!(update_json["message"], "Ticket updated successfully.");
+    assert_eq!(update_json["data"]["title"], "Updated Title");
+    assert_eq!(update_json["data"]["description"], "Updated Description");
+    // category_id harus tetap 1 (BR-009)
+    assert_eq!(update_json["data"]["category"]["id"], 1);
+    assert_eq!(update_json["data"]["category"]["name"], "Hardware");
+
+    // Verifikasi ticket_histories: hanya 1 initial status_id + 2 perubahan (title, description)
+    let histories = sqlx::query!(
+        "SELECT field_change, old_value, new_value FROM ticket_histories WHERE ticket_id = $1 ORDER BY created_at ASC",
+        ticket_id
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(histories.len(), 3);
+    assert!(histories.iter().any(|h| h.field_change == "title"
+        && h.old_value.as_deref() == Some("Judul Awal")
+        && h.new_value.as_deref() == Some("Updated Title")));
+    assert!(histories.iter().any(|h| h.field_change == "description"
+        && h.old_value.as_deref() == Some("Deskripsi Awal")
+        && h.new_value.as_deref() == Some("Updated Description")));
+    assert!(!histories.iter().any(|h| h.field_change == "category_id"));
+
+    // Verifikasi audit_logs untuk update
+    let audit = sqlx::query!(
+        "SELECT description, old_data, new_data FROM audit_logs WHERE module_id = $1 AND action = 'update'",
+        ticket_id.to_string()
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("Audit log update harus tercatat");
+
+    assert_eq!(
+        audit.description,
+        Some(format!("Ticket #{ticket_number} diperbarui."))
+    );
+    let new_data = audit.new_data.unwrap();
+    assert_eq!(new_data["title"], "Updated Title");
+    assert_eq!(new_data["description"], "Updated Description");
+    assert!(new_data.get("category_id").is_none());
+}
+
+#[tokio::test]
+async fn test_update_ticket_technician_can_update_category_id_and_logs_category_name_history() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, emp_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (_tech, tech_token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, false, UserStatus::Active).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Aplikasi Crash",
+                        "description": "Error saat dibuka",
+                        "category_id": 1,
+                        "priority_id": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ticket_id: Uuid = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Technician mengubah category_id dari 1 (Hardware) ke 2 (Software) tanpa mengubah title
+    let update_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("PUT")
+                .header(header::AUTHORIZATION, format!("Bearer {tech_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Aplikasi Crash",
+                        "category_id": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(update_res.status(), StatusCode::OK);
+    let update_json = response_json(update_res).await;
+    assert_eq!(update_json["data"]["category"]["id"], 2);
+    assert_eq!(update_json["data"]["category"]["name"], "Software");
+
+    // Verifikasi history: tidak ada entry 'title' karena nilainya tidak berubah,
+    // dan 'category_id' menyimpan nama kategori ("Hardware" -> "Software")
+    let histories = sqlx::query!(
+        "SELECT field_change, old_value, new_value FROM ticket_histories WHERE ticket_id = $1",
+        ticket_id
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap();
+
+    assert!(!histories.iter().any(|h| h.field_change == "title"));
+    assert!(histories.iter().any(|h| h.field_change == "category_id"
+        && h.old_value.as_deref() == Some("Hardware")
+        && h.new_value.as_deref() == Some("Software")));
+}
+
+#[tokio::test]
+async fn test_update_ticket_resolved_editable_and_closed_rejected_403_even_for_admin() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, emp_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (_admin, admin_token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Administrator,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Typo Judul",
+                        "description": "Deskripsi awal",
+                        "category_id": 1,
+                        "priority_id": 3
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ticket_id: Uuid = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // 1. Set RESOLVED -> reporter masih bisa edit
+    sqlx::query("UPDATE tickets SET status_id = 4, resolved_at = NOW() WHERE id = $1")
+        .bind(ticket_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let res_resolved = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("PUT")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "title": "Fixed typo" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_resolved.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(res_resolved).await["data"]["title"],
+        "Fixed typo"
+    );
+
+    // 2. Set CLOSED -> Employee ditolak 403
+    sqlx::query("UPDATE tickets SET status_id = 5, closed_at = NOW() WHERE id = $1")
+        .bind(ticket_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let res_closed_emp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("PUT")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "title": "Should fail" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_closed_emp.status(), StatusCode::FORBIDDEN);
+
+    // 3. CLOSED juga ditolak 403 untuk Admin
+    let res_closed_admin = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("PUT")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "title": "Admin try" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_closed_admin.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_update_ticket_rejects_prohibited_fields_and_invalid_category_422() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Test Prohibited",
+                        "description": "Deskripsi valid",
+                        "category_id": 1,
+                        "priority_id": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ticket_id = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Kirim field prohibited (status_id, technician_id, sla_deadline: null)
+    let res_prohibited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("PUT")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Test",
+                        "status_id": 3,
+                        "technician_id": 999,
+                        "sla_deadline": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_prohibited.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let json_prohibited = response_json(res_prohibited).await;
+    assert_eq!(
+        json_prohibited["errors"]["status_id"][0],
+        "Status tiket tidak dapat diubah lewat update umum."
+    );
+    assert_eq!(
+        json_prohibited["errors"]["technician_id"][0],
+        "Teknisi tiket tidak dapat diubah lewat update umum."
+    );
+    assert_eq!(
+        json_prohibited["errors"]["sla_deadline"][0],
+        "Batas waktu SLA tidak dapat diubah."
+    );
+
+    // 2. Kirim category_id tidak valid -> 422
+    let res_invalid_cat = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("PUT")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "category_id": 99999 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_invalid_cat.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let json_cat = response_json(res_invalid_cat).await;
+    assert_eq!(
+        json_cat["errors"]["category_id"][0],
+        "Kategori yang dipilih tidak valid."
+    );
+}

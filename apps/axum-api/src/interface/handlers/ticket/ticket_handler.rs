@@ -1,7 +1,7 @@
 use axum::extract::State;
 
 use crate::{
-    application::dtos::{CreateTicketRequest, TicketResponse},
+    application::dtos::{CreateTicketRequest, TicketResponse, UpdateTicketRequest},
     common::{ApiResponse, ApiResult},
     domain::{
         authorization::{gate::Gate, policies::TicketPolicy},
@@ -41,5 +41,24 @@ pub async fn create_ticket(
     Ok(ApiResponse::created(
         response,
         "Ticket created successfully.",
+    ))
+}
+
+pub async fn update_ticket(
+    State(state): State<AppState>,
+    AuthUser(user, _): AuthUser,
+    client: ClientInfo,
+    ticket: Ticket,
+    ValidatedJson(payload): ValidatedJson<UpdateTicketRequest>,
+) -> ApiResult<TicketResponse> {
+    TicketPolicy::update(&user, &ticket)?;
+    let response = state
+        .ticket_service
+        .update_ticket(payload, ticket, user, client)
+        .await?;
+
+    Ok(ApiResponse::success(
+        response,
+        "Ticket updated successfully.",
     ))
 }

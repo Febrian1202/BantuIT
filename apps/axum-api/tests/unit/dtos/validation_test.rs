@@ -2,7 +2,9 @@ use bantuit::application::dtos::{
     CreateDepartmentRequest, CreateTicketCategoryRequest, CreateTicketPriorityRequest,
     CreateTicketRequest, LoginRequest, UpdateDepartmentRequest, UpdatePasswordRequest,
     UpdateProfileRequest, UpdateTicketCategoryRequest, UpdateTicketPriorityRequest,
+    UpdateTicketRequest,
 };
+use serde_json::json;
 use validator::Validate;
 
 #[test]
@@ -466,4 +468,80 @@ fn test_create_ticket_request_fails_on_empty_or_whitespace_description() {
     };
     assert!(spaces_desc.validate().is_err());
 }
+
+#[test]
+fn test_update_ticket_request_partial_validation_success() {
+    let empty_payload: UpdateTicketRequest = serde_json::from_value(json!({})).unwrap();
+    assert!(empty_payload.validate().is_ok());
+
+    let title_only: UpdateTicketRequest =
+        serde_json::from_value(json!({ "title": "Judul baru" })).unwrap();
+    assert!(title_only.validate().is_ok());
+
+    let full_allowed: UpdateTicketRequest = serde_json::from_value(json!({
+        "title": "Judul diperbarui",
+        "description": "Deskripsi diperbarui",
+        "category_id": 2
+    }))
+    .unwrap();
+    assert!(full_allowed.validate().is_ok());
+}
+
+#[test]
+fn test_update_ticket_request_fails_on_invalid_title_or_description() {
+    let empty_title: UpdateTicketRequest =
+        serde_json::from_value(json!({ "title": "   " })).unwrap();
+    let err_empty = empty_title.validate().unwrap_err();
+    assert!(err_empty.field_errors().contains_key("title"));
+
+    let long_title: UpdateTicketRequest =
+        serde_json::from_value(json!({ "title": "X".repeat(201) })).unwrap();
+    let err_long = long_title.validate().unwrap_err();
+    assert!(err_long.field_errors().contains_key("title"));
+
+    let empty_desc: UpdateTicketRequest =
+        serde_json::from_value(json!({ "description": "  \t " })).unwrap();
+    let err_desc = empty_desc.validate().unwrap_err();
+    assert!(err_desc.field_errors().contains_key("description"));
+}
+
+#[test]
+fn test_update_ticket_request_prohibited_fields_rejected_including_null() {
+    let prohibited_cases = vec![
+        ("status_id", json!(3), "Status tiket tidak dapat diubah lewat update umum."),
+        ("technician_id", json!(999), "Teknisi tiket tidak dapat diubah lewat update umum."),
+        ("reporter_id", json!("some-uuid"), "Pelapor tiket tidak dapat diubah."),
+        ("ticket_number", json!("TCK-9999"), "Nomor tiket tidak dapat diubah."),
+        ("sla_duration_minutes", json!(120), "Durasi SLA tidak dapat diubah."),
+        ("sla_deadline", json!("2026-12-01T00:00:00Z"), "Batas waktu SLA tidak dapat diubah."),
+        ("sla_breached", json!(true), "Status SLA tidak dapat diubah."),
+        ("sla_breached_at", json!("2026-12-01T00:00:00Z"), "Waktu Breach SLA tidak dapat diubah."),
+        ("resolved_at", json!("2026-12-01T00:00:00Z"), "Waktu resolusi tidak dapat diubah."),
+        ("closed_at", json!("2026-12-01T00:00:00Z"), "Waktu penutupan tidak dapat diubah."),
+        ("department_id", json!(1), "Departemen tidak dapat diubah."),
+    ];
+
+    for (field, val, expected_msg) in prohibited_cases {
+        // 1. Kirim nilai biasa
+        let req: UpdateTicketRequest =
+            serde_json::from_value(json!({ field: val })).expect("Deserialisasi harus berhasil");
+        let err = req.validate().expect_err(&format!("Field {field} harus ditolak"));
+        let field_errs = err.field_errors();
+        assert!(field_errs.contains_key(field), "Harus ada error di field {field}");
+        assert_eq!(
+            field_errs[field][0].message.as_deref(),
+            Some(expected_msg),
+            "Pesan error untuk {field} tidak sesuai"
+        );
+
+        // 2. Kirim nilai null eksplisit -> tetap harus ditolak!
+        let req_null: UpdateTicketRequest =
+            serde_json::from_value(json!({ field: null })).expect("Deserialisasi null harus berhasil");
+        let err_null = req_null
+            .validate()
+            .expect_err(&format!("Field {field}: null juga harus ditolak"));
+        assert!(err_null.field_errors().contains_key(field));
+    }
+}
+
 

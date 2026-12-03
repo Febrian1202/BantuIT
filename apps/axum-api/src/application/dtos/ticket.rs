@@ -1,9 +1,13 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
-use crate::domain::models::{TicketCategoryWithParent, TicketPriority};
+use crate::{
+    common::{deserialize_present, validate_prohibited},
+    domain::models::{TicketCategoryWithParent, TicketPriority},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParentCategoryResponse {
@@ -294,4 +298,91 @@ fn validate_desc_ticket(desc: &str) -> Result<(), ValidationError> {
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+pub struct UpdateTicketRequest {
+    #[validate(custom(function = "validate_title_ticket"))]
+    pub title: Option<String>,
+
+    #[validate(custom(function = "validate_desc_ticket"))]
+    pub description: Option<String>,
+    pub category_id: Option<i32>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Status tiket tidak dapat diubah lewat update umum."
+    ))]
+    pub status_id: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Teknisi tiket tidak dapat diubah lewat update umum."
+    ))]
+    pub technician_id: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Pelapor tiket tidak dapat diubah."
+    ))]
+    pub reporter_id: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Nomor tiket tidak dapat diubah."
+    ))]
+    pub ticket_number: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Durasi SLA tidak dapat diubah."
+    ))]
+    pub sla_duration_minutes: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Batas waktu SLA tidak dapat diubah."
+    ))]
+    pub sla_deadline: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Status SLA tidak dapat diubah."
+    ))]
+    pub sla_breached: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Waktu Breach SLA tidak dapat diubah."
+    ))]
+    pub sla_breached_at: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Waktu resolusi tidak dapat diubah."
+    ))]
+    pub resolved_at: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Waktu penutupan tidak dapat diubah."
+    ))]
+    pub closed_at: Option<Value>,
+
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[validate(custom(
+        function = "validate_prohibited",
+        message = "Departemen tidak dapat diubah."
+    ))]
+    pub department_id: Option<Value>,
 }
