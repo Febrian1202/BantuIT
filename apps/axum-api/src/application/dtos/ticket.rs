@@ -386,3 +386,6 @@ pub struct UpdateTicketRequest {
     ))]
     pub department_id: Option<Value>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteTicketResponse;

@@ -1535,3 +1535,252 @@ async fn test_update_ticket_rejects_prohibited_fields_and_invalid_category_422()
         "Kategori yang dipilih tidak valid."
     );
 }
+
+#[tokio::test]
+async fn test_delete_ticket_unauthenticated_returns_401() {
+    let (_state, app) = setup_test_app().await;
+
+    let request = Request::builder()
+        .uri(format!("/api/tickets/{}", Uuid::now_v7()))
+        .method("DELETE")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_delete_ticket_blocked_if_user_must_change_password() {
+    let (state, app) = setup_test_app().await;
+
+    let (_admin, token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Administrator,
+        true,
+        UserStatus::Active,
+    )
+    .await;
+
+    let request = Request::builder()
+        .uri(format!("/api/tickets/{}", Uuid::now_v7()))
+        .method("DELETE")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_delete_ticket_invalid_uuid_and_not_found() {
+    let (state, app) = setup_test_app().await;
+
+    let (_admin, token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Administrator,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    let res_bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets/bukan-uuid")
+                .method("DELETE")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
+
+    let res_not_found = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{}", Uuid::now_v7()))
+                .method("DELETE")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_not_found.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_delete_ticket_forbidden_for_non_admin_roles() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, emp_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (_tech, tech_token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, false, UserStatus::Active).await;
+    let (_mgr, mgr_token, _) =
+        insert_test_user(&state.pool, RoleName::Manager, false, UserStatus::Active).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Tiket Tidak Boleh Dihapus Non-Admin",
+                        "description": "Deskripsi valid",
+                        "category_id": 1,
+                        "priority_id": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let ticket_id: Uuid = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    for token in [&emp_token, &tech_token, &mgr_token] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tickets/{ticket_id}"))
+                    .method("DELETE")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Pastikan tiket masih aktif di database
+    let row = sqlx::query!("SELECT deleted_at FROM tickets WHERE id = $1", ticket_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert!(row.deleted_at.is_none());
+}
+
+#[tokio::test]
+async fn test_delete_ticket_success_for_admin_soft_deletes_and_logs_audit() {
+    let (state, app) = setup_test_app().await;
+
+    let (_employee, emp_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (_admin, admin_token, _) = insert_test_user(
+        &state.pool,
+        RoleName::Administrator,
+        false,
+        UserStatus::Active,
+    )
+    .await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Tiket Untuk Dihapus Admin",
+                        "description": "Deskripsi tiket",
+                        "category_id": 1,
+                        "priority_id": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created_json = response_json(create_res).await;
+    let ticket_id: Uuid = created_json["data"]["id"].as_str().unwrap().parse().unwrap();
+    let ticket_number = created_json["data"]["ticket_number"].as_str().unwrap();
+
+    // Admin menghapus tiket -> 200 OK
+    let delete_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("DELETE")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_res.status(), StatusCode::OK);
+    let delete_json = response_json(delete_res).await;
+    assert_eq!(delete_json["success"], true);
+    assert_eq!(delete_json["message"], "Ticket deleted successfully.");
+    assert!(delete_json["data"].is_null());
+
+    // Verifikasi soft-delete (row masih ada dengan deleted_at terisi)
+    let row = sqlx::query!("SELECT deleted_at FROM tickets WHERE id = $1", ticket_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert!(row.deleted_at.is_some());
+
+    // Verifikasi audit log
+    let audit = sqlx::query!(
+        "SELECT action, module, description FROM audit_logs WHERE module_id = $1 AND action = 'delete'",
+        ticket_id.to_string()
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("Audit log delete harus tercatat");
+    assert_eq!(audit.module, "ticket");
+    assert_eq!(
+        audit.description,
+        Some(format!("Ticket #{ticket_number} dihapus."))
+    );
+
+    // GET dan DELETE ulang mengembalikan 404 Not Found
+    let get_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_after.status(), StatusCode::NOT_FOUND);
+
+    let delete_again = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}"))
+                .method("DELETE")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_again.status(), StatusCode::NOT_FOUND);
+}

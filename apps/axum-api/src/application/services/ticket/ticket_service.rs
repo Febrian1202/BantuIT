@@ -507,6 +507,41 @@ impl TicketService {
         Ok(response)
     }
 
+    pub async fn delete_ticket(
+        &self,
+        ticket: Ticket,
+        actor: User,
+        client: ClientInfo,
+    ) -> Result<(), AppError> {
+        let mut tx = self.pool.begin().await?;
+
+        self.ticket
+            .ticket_repo
+            .soft_delete_by_id(&mut tx, ticket.id)
+            .await?;
+
+        let entry = AuditEntry {
+            module_id: ticket.id.to_string(),
+            description: Some(format!("Ticket #{} dihapus.", ticket.ticket_number)),
+            old_data: None,
+            new_data: None,
+        };
+
+        self.audit_logger
+            .log(
+                &mut tx,
+                actor.id,
+                AuditAction::Delete,
+                AuditModule::Ticket,
+                entry,
+                client,
+            )
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn resolve_relations(
         &self,
         ticket: &Ticket,

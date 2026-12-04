@@ -88,4 +88,16 @@ impl TicketRepo for TicketRepository {
 
         Ok(ticket)
     }
+
+    async fn soft_delete_by_id(
+        &self,
+        conn: &mut PgConnection,
+        ticket_id: Uuid,
+    ) -> Result<(), AppError> {
+        sqlx::query_file!("./src/sql/ticket/soft_delete_by_id.sql", ticket_id)
+            .execute(conn)
+            .await?;
+
+        Ok(())
+    }
 }

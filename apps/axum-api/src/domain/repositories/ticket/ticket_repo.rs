@@ -26,6 +26,11 @@ pub trait TicketRepo: Send + Sync {
         description: String,
         category_id: i32,
     ) -> Result<Ticket, AppError>;
+    async fn soft_delete_by_id(
+        &self,
+        conn: &mut PgConnection,
+        ticket_id: Uuid,
+    ) -> Result<(), AppError>;
 }
 
 pub type DynTicketRepo = Arc<dyn TicketRepo>;

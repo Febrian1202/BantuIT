@@ -1,7 +1,9 @@
 use axum::extract::State;
 
 use crate::{
-    application::dtos::{CreateTicketRequest, TicketResponse, UpdateTicketRequest},
+    application::dtos::{
+        CreateTicketRequest, DeleteTicketResponse, TicketResponse, UpdateTicketRequest,
+    },
     common::{ApiResponse, ApiResult},
     domain::{
         authorization::{gate::Gate, policies::TicketPolicy},
@@ -34,6 +36,7 @@ pub async fn create_ticket(
     ValidatedJson(payload): ValidatedJson<CreateTicketRequest>,
 ) -> ApiResult<TicketResponse> {
     Gate::check(&user, TicketCreate)?;
+    TicketPolicy::create(&user)?;
     let response = state
         .ticket_service
         .create_ticket(payload, user, client)
@@ -60,5 +63,23 @@ pub async fn update_ticket(
     Ok(ApiResponse::success(
         response,
         "Ticket updated successfully.",
+    ))
+}
+
+pub async fn delete_ticket(
+    State(state): State<AppState>,
+    AuthUser(user, _): AuthUser,
+    client: ClientInfo,
+    ticket: Ticket,
+) -> ApiResult<DeleteTicketResponse> {
+    TicketPolicy::delete(&user, &ticket)?;
+    state
+        .ticket_service
+        .delete_ticket(ticket, user, client)
+        .await?;
+    let response = DeleteTicketResponse;
+    Ok(ApiResponse::success(
+        response,
+        "Ticket deleted successfully.",
     ))
 }
