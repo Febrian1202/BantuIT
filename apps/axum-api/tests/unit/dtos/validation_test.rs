@@ -1,8 +1,8 @@
 use bantuit::application::dtos::{
     CreateDepartmentRequest, CreateTicketCategoryRequest, CreateTicketPriorityRequest,
-    CreateTicketRequest, LoginRequest, UpdateDepartmentRequest, UpdatePasswordRequest,
-    UpdateProfileRequest, UpdateTicketCategoryRequest, UpdateTicketPriorityRequest,
-    UpdateTicketRequest,
+    CreateTicketRequest, IndexTicketQuery, LoginRequest, UpdateDepartmentRequest,
+    UpdatePasswordRequest, UpdateProfileRequest, UpdateTicketCategoryRequest,
+    UpdateTicketPriorityRequest, UpdateTicketRequest,
 };
 use serde_json::json;
 use validator::Validate;
@@ -543,5 +543,78 @@ fn test_update_ticket_request_prohibited_fields_rejected_including_null() {
         assert!(err_null.field_errors().contains_key(field));
     }
 }
+
+#[test]
+fn test_index_ticket_query_validation_and_helpers_success() {
+    // Query kosong dan string kosong harus terkonversi menjadi None dan valid
+    let empty_q: IndexTicketQuery = serde_json::from_value(json!({
+        "search": "   ",
+        "status_id": "",
+        "per_page": ""
+    }))
+    .unwrap();
+    assert!(empty_q.validate().is_ok());
+    assert!(empty_q.search.is_none());
+    assert!(empty_q.status_id.is_none());
+    assert_eq!(empty_q.page_or_default(), 1);
+    assert_eq!(empty_q.per_page_clamped(), 10);
+
+    let tech_uuid = uuid::Uuid::new_v4().to_string();
+    let valid_q: IndexTicketQuery = serde_json::from_value(json!({
+        "status_id": "1,4",
+        "priority_id": "1,2,3",
+        "category_id": "2",
+        "technician_id": tech_uuid,
+        "sla_status": "breached",
+        "created_from": "2024-01-01",
+        "created_to": "2024-01-31",
+        "sort_by": "sla_deadline",
+        "sort_dir": "asc",
+        "page": "2",
+        "per_page": "500"
+    }))
+    .unwrap();
+    assert!(valid_q.validate().is_ok());
+    assert_eq!(IndexTicketQuery::parse_ids(&valid_q.status_id), vec![1, 4]);
+    assert_eq!(valid_q.page_or_default(), 2);
+    assert_eq!(valid_q.per_page_clamped(), 100);
+
+    let unassigned_q: IndexTicketQuery =
+        serde_json::from_value(json!({ "technician_id": "unassigned" })).unwrap();
+    assert!(unassigned_q.validate().is_ok());
+}
+
+#[test]
+fn test_index_ticket_query_validation_fails_on_invalid_params() {
+    let invalid_cases = vec![
+        ("status_id", "1,abc", "Filter status tidak valid."),
+        ("priority_id", "0", "Filter prioritas tidak valid."),
+        ("category_id", "1,,2", "Filter kategori tidak valid."),
+        ("technician_id", "123", "Filter teknisi tidak valid."),
+        ("reporter_id", "not-uuid", "Filter pelapor tidak valid."),
+        ("department_id", "0", "Filter departemen tidak valid."),
+        ("asset_id", "bad-uuid", "Filter aset tidak valid."),
+        ("sla_status", "late", "Filter SLA tidak valid."),
+        ("created_from", "2024-02-30", "Tanggal awal tidak valid."),
+        ("created_to", "01-01-2024", "Tanggal akhir tidak valid."),
+        ("sort_by", "password", "Kolom sort_by tidak valid."),
+        ("sort_dir", "up", "Arah pengurutan tidak valid."),
+        ("page", "0", "Halaman minimal 1."),
+        ("page", "abc", "Halaman harus berupa angka."),
+        ("per_page", "0", "Per halaman minimal 1."),
+        ("per_page", "xyz", "Per halaman harus berupa angka."),
+    ];
+
+    for (field, val, expected_msg) in invalid_cases {
+        let q: IndexTicketQuery = serde_json::from_value(json!({ field: val })).unwrap();
+        let err = q
+            .validate()
+            .expect_err(&format!("Query {field}={val} harus ditolak"));
+        let errs = err.field_errors();
+        assert!(errs.contains_key(field), "Harus ada error di field {field}");
+        assert_eq!(errs[field][0].message.as_deref(), Some(expected_msg));
+    }
+}
+
 
 

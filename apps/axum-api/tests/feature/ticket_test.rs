@@ -1784,3 +1784,751 @@ async fn test_delete_ticket_success_for_admin_soft_deletes_and_logs_audit() {
         .unwrap();
     assert_eq!(delete_again.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn test_index_ticket_unauthenticated_and_must_change_password() {
+    let (state, app) = setup_test_app().await;
+
+    let res_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let (_emp, token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, true, UserStatus::Active).await;
+    let res_pwd = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_pwd.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_index_ticket_employee_scoped_to_own_and_ignores_reporter_id_and_deleted() {
+    let (state, app) = setup_test_app().await;
+
+    let (emp_a, token_a, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (_emp_b, token_b, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+
+    // Employee A buat 3 tiket aktif + 1 tiket yang nanti di-soft-delete
+    let mut ticket_ids_a = Vec::new();
+    for i in 1..=4 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tickets")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("EmpA Ticket {i}"),
+                            "description": "Desc",
+                            "category_id": 1,
+                            "priority_id": 1
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        ticket_ids_a.push(
+            response_json(res).await["data"]["id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+        );
+    }
+
+    // Soft-delete tiket ke-4 milik Employee A
+    sqlx::query("UPDATE tickets SET deleted_at = NOW() WHERE id = $1")
+        .bind(ticket_ids_a[3])
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // Employee B buat 2 tiket
+    let mut emp_b_id = String::new();
+    for i in 1..=2 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tickets")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, format!("Bearer {token_b}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("EmpB Ticket {i}"),
+                            "description": "Desc",
+                            "category_id": 1,
+                            "priority_id": 1
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        emp_b_id = response_json(res).await["data"]["reporter"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    }
+
+    // Employee A hanya melihat 3 tiket aktif miliknya
+    let res_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_a.status(), StatusCode::OK);
+    let json_a = response_json(res_a).await;
+    assert_eq!(json_a["meta"]["total"], 3);
+    for item in json_a["data"].as_array().unwrap() {
+        assert_eq!(item["reporter"]["id"], emp_a.id.to_string());
+    }
+
+    // Employee A mencoba filter ?reporter_id=emp_b -> tetap diabaikan, hanya melihat tiketnya sendiri (3)
+    let res_spoof = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?reporter_id={emp_b_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_spoof.status(), StatusCode::OK);
+    assert_eq!(response_json(res_spoof).await["meta"]["total"], 3);
+}
+
+#[tokio::test]
+async fn test_index_ticket_search_and_wildcard_escaping() {
+    let (state, app) = setup_test_app().await;
+
+    let (_emp, token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+
+    let titles = [
+        "Laptop 50% rusak",
+        "Monitor_Screen mati",
+        "Printer normal",
+    ];
+    let mut first_ticket_number = String::new();
+
+    for (idx, title) in titles.iter().enumerate() {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tickets")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": title,
+                            "description": "Desc",
+                            "category_id": 1,
+                            "priority_id": 1
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        if idx == 0 {
+            first_ticket_number = response_json(res).await["data"]["ticket_number"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        }
+    }
+
+    // Cari wildcard literal '%' -> harus cocok hanya 1 ("Laptop 50% rusak")
+    let res_pct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?search=%25")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_pct.status(), StatusCode::OK);
+    let json_pct = response_json(res_pct).await;
+    assert_eq!(json_pct["meta"]["total"], 1);
+    assert_eq!(json_pct["data"][0]["title"], "Laptop 50% rusak");
+
+    // Cari wildcard literal '_' -> harus cocok hanya 1 ("Monitor_Screen mati")
+    let res_underscore = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?search=_")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_underscore.status(), StatusCode::OK);
+    let json_underscore = response_json(res_underscore).await;
+    assert_eq!(json_underscore["meta"]["total"], 1);
+    assert_eq!(json_underscore["data"][0]["title"], "Monitor_Screen mati");
+
+    // Cari berdasarkan ticket_number (case-insensitive)
+    let res_num = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?search={}", first_ticket_number.to_lowercase()))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_num.status(), StatusCode::OK);
+    assert_eq!(response_json(res_num).await["meta"]["total"], 1);
+}
+
+#[tokio::test]
+async fn test_index_ticket_sla_status_filter_and_defensive_evaluation() {
+    let (state, app) = setup_test_app().await;
+
+    let (_emp, token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+
+    let mut ids = Vec::new();
+    for i in 1..=4 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tickets")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("SLA Test {i}"),
+                            "description": "Desc",
+                            "category_id": 1,
+                            "priority_id": 1
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        ids.push(
+            response_json(res).await["data"]["id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+        );
+    }
+
+    // Tiket 0: OPEN, sla_breached = false, deadline sudah lewat -> breached (defensif D-28)
+    sqlx::query("UPDATE tickets SET sla_deadline = NOW() - INTERVAL '1 hour' WHERE id = $1")
+        .bind(ids[0])
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // Tiket 1: OPEN, sla_breached = true -> breached
+    sqlx::query("UPDATE tickets SET sla_breached = TRUE, sla_breached_at = NOW() WHERE id = $1")
+        .bind(ids[1])
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // Tiket 2: RESOLVED (status_id=4), deadline sudah lewat, sla_breached = false -> on_track (D-28)
+    sqlx::query("UPDATE tickets SET status_id = 4, resolved_at = NOW(), sla_deadline = NOW() - INTERVAL '2 hours', sla_breached = FALSE WHERE id = $1")
+        .bind(ids[2])
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // Tiket 3: OPEN, deadline masa depan -> on_track (default)
+
+    let res_breached = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?sla_status=breached")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_breached.status(), StatusCode::OK);
+    let json_breached = response_json(res_breached).await;
+    assert_eq!(json_breached["meta"]["total"], 2);
+    for item in json_breached["data"].as_array().unwrap() {
+        assert_eq!(item["sla_status"], "breached");
+    }
+
+    let res_on_track = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?sla_status=on_track")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_on_track.status(), StatusCode::OK);
+    let json_on_track = response_json(res_on_track).await;
+    assert_eq!(json_on_track["meta"]["total"], 2);
+    for item in json_on_track["data"].as_array().unwrap() {
+        assert_eq!(item["sla_status"], "on_track");
+    }
+}
+
+#[tokio::test]
+async fn test_index_ticket_privileged_filters_and_date_range() {
+    let (state, app) = setup_test_app().await;
+
+    let (emp, emp_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (tech, _tech_token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, false, UserStatus::Active).await;
+    let (_mgr, mgr_token, _) =
+        insert_test_user(&state.pool, RoleName::Manager, false, UserStatus::Active).await;
+
+    let (asset_id, _) = insert_test_asset(&state.pool, "ThinkPad Filter", "assigned").await;
+    assign_test_asset(&state.pool, asset_id, emp.id).await;
+
+    // Buat department khusus untuk test ini agar unik
+    let dept_name = format!("Dept-{}", Uuid::new_v4().simple());
+    let dept_id: i32 = sqlx::query_scalar!(
+        "INSERT INTO departments (name, description, created_at, updated_at) VALUES ($1, $2, NOW(), NOW()) RETURNING id",
+        dept_name,
+        format!("Desc-{}", Uuid::new_v4().simple())
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+
+    let tag = format!("TAG-{}", &Uuid::new_v4().simple().to_string()[..8]);
+
+    // Tiket 1: cat=1, prio=1, asset_id=Some, dept=dept_id, assigned to tech, created 2024-01-15
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": format!("{tag} Satu"),
+                        "description": "Desc 1",
+                        "category_id": 1,
+                        "priority_id": 1,
+                        "asset_id": asset_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let t1_id: Uuid = response_json(r1).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    sqlx::query("UPDATE tickets SET status_id = 2, technician_id = $2, department_id = $3, created_at = '2024-01-15T10:00:00Z' WHERE id = $1")
+        .bind(t1_id)
+        .bind(tech.id)
+        .bind(dept_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // Tiket 2: cat=2, prio=2, unassigned, status=4 (RESOLVED), created 2024-02-20
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": format!("{tag} Dua"),
+                        "description": "Desc 2",
+                        "category_id": 2,
+                        "priority_id": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let t2_id: Uuid = response_json(r2).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    sqlx::query("UPDATE tickets SET status_id = 4, resolved_at = NOW(), created_at = '2024-02-20T10:00:00Z' WHERE id = $1")
+        .bind(t2_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // Cek filter multi-ID status_id=2,4 + search tag
+    let res_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?search={tag}&status_id=2,4"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(res_status).await["meta"]["total"], 2);
+
+    // Cek filter priority_id=1 + category_id=1
+    let res_prio_cat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?search={tag}&priority_id=1&category_id=1"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(res_prio_cat).await["meta"]["total"], 1);
+
+    // Cek filter technician_id={tech.id} (tanpa search, UUID unik)
+    let res_tech = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?technician_id={}", tech.id))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(res_tech).await["meta"]["total"], 1);
+
+    // Cek filter technician_id=unassigned + tag
+    let res_unassigned = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?search={tag}&technician_id=unassigned"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(res_unassigned).await["meta"]["total"], 1);
+
+    // Cek filter reporter_id={emp.id}
+    let res_rep = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?reporter_id={}", emp.id))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(res_rep).await["meta"]["total"], 2);
+
+    // Cek filter department_id={dept_id}
+    let res_dept = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?department_id={dept_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(res_dept).await["meta"]["total"], 1);
+
+    // Cek filter asset_id={asset_id}
+    let res_asset = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets?asset_id={asset_id}"))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(res_asset).await["meta"]["total"], 1);
+
+    // Cek filter rentang tanggal created_from & created_to
+    let res_date = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/tickets?search={tag}&created_from=2024-01-01&created_to=2024-01-31"
+                ))
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json_date = response_json(res_date).await;
+    assert_eq!(json_date["meta"]["total"], 1);
+    assert_eq!(json_date["data"][0]["id"], t1_id.to_string());
+}
+
+#[tokio::test]
+async fn test_index_ticket_sorting_and_invalid_params_return_422() {
+    let (state, app) = setup_test_app().await;
+
+    let (_emp, token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+
+    // Invalid sort_by -> 422
+    let res_bad_sort = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?sort_by=password")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad_sort.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response_json(res_bad_sort).await["errors"]["sort_by"][0],
+        "Kolom sort_by tidak valid."
+    );
+
+    // Buat 2 tiket dengan priority_id 3 dan 1, lalu test sort_by=priority_id&sort_dir=asc
+    for prio in [3, 1] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tickets")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("Prio {prio}"),
+                            "description": "Desc",
+                            "category_id": 1,
+                            "priority_id": prio
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+
+    let res_sorted = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?sort_by=priority_id&sort_dir=asc")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_sorted.status(), StatusCode::OK);
+    let json_sorted = response_json(res_sorted).await;
+    assert_eq!(json_sorted["data"][0]["priority"]["id"], 1);
+    assert_eq!(json_sorted["data"][1]["priority"]["id"], 3);
+}
+
+#[tokio::test]
+async fn test_index_ticket_pagination_meta_structure_and_per_page_clamping() {
+    let (state, app) = setup_test_app().await;
+
+    let (_emp, token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+
+    for i in 1..=5 {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tickets")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("Page Ticket {i}"),
+                            "description": "Desc",
+                            "category_id": 1,
+                            "priority_id": 2
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+
+    // Halaman 1 (per_page=2): meta tepat 6 key tanpa links, from=1, to=2
+    let res_p1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?per_page=2&page=1")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_p1.status(), StatusCode::OK);
+    let json_p1 = response_json(res_p1).await;
+    let meta_p1 = json_p1["meta"].as_object().unwrap();
+    assert_eq!(meta_p1.len(), 6);
+    assert!(!meta_p1.contains_key("links"));
+    assert_eq!(meta_p1["current_page"], 1);
+    assert_eq!(meta_p1["per_page"], 2);
+    assert_eq!(meta_p1["total"], 5);
+    assert_eq!(meta_p1["last_page"], 3);
+    assert_eq!(meta_p1["from"], 1);
+    assert_eq!(meta_p1["to"], 2);
+
+    // Pastikan struktur item list ringkas (tidak ada description / reporter.department)
+    let first_item = &json_p1["data"][0];
+    assert!(first_item.get("description").is_none());
+    assert!(first_item["reporter"].get("department").is_none());
+
+    // Halaman 3 (1 item tersisa): from=5, to=5
+    let res_p3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?per_page=2&page=3")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json_p3 = response_json(res_p3).await;
+    assert_eq!(json_p3["data"].as_array().unwrap().len(), 1);
+    assert_eq!(json_p3["meta"]["from"], 5);
+    assert_eq!(json_p3["meta"]["to"], 5);
+
+    // Halaman melebihi total: data kosong, from=null, to=null
+    let res_p10 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?per_page=2&page=10")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json_p10 = response_json(res_p10).await;
+    assert_eq!(json_p10["data"].as_array().unwrap().len(), 0);
+    assert!(json_p10["meta"]["from"].is_null());
+    assert!(json_p10["meta"]["to"].is_null());
+
+    // per_page=500 di-clamp maksimal 100
+    let res_clamp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets?per_page=500")
+                .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(res_clamp).await["meta"]["per_page"], 100);
+}

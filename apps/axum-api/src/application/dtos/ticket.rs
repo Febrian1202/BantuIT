@@ -1,11 +1,11 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
 use crate::{
-    common::{deserialize_present, validate_prohibited},
+    common::{deserialize_present, empty_string_as_none, validate_prohibited},
     domain::models::{TicketCategoryWithParent, TicketPriority},
 };
 
@@ -239,6 +239,12 @@ pub struct TicketReporterInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketListReporterInfo {
+    pub id: Uuid,
+    pub full_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TicketTechnicianInfo {
     pub id: Uuid,
     pub full_name: String,
@@ -389,3 +395,239 @@ pub struct UpdateTicketRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteTicketResponse;
+
+fn validate_comma_ids(val: &str) -> Result<(), ValidationError> {
+    let valid = !val.is_empty()
+        && val
+            .split(',')
+            .all(|part| part.parse::<i32>().is_ok_and(|id| id > 0));
+    if valid {
+        Ok(())
+    } else {
+        Err(ValidationError::new("comma_ids"))
+    }
+}
+
+fn validate_technician_filter(val: &str) -> Result<(), ValidationError> {
+    if val == "unassigned" || Uuid::parse_str(val).is_ok() {
+        Ok(())
+    } else {
+        Err(ValidationError::new("technician_id"))
+    }
+}
+
+fn validate_uuid_filter(val: &str) -> Result<(), ValidationError> {
+    if Uuid::parse_str(val).is_ok() {
+        Ok(())
+    } else {
+        Err(ValidationError::new("uuid"))
+    }
+}
+
+fn validate_positive_int(val: &str) -> Result<(), ValidationError> {
+    if val.parse::<i32>().is_ok_and(|n| n > 0) {
+        Ok(())
+    } else {
+        Err(ValidationError::new("integer"))
+    }
+}
+
+fn validate_sla_status(val: &str) -> Result<(), ValidationError> {
+    if matches!(val, "on_track" | "breached") {
+        Ok(())
+    } else {
+        Err(ValidationError::new("sla_status"))
+    }
+}
+
+fn validate_ymd_date(val: &str) -> Result<(), ValidationError> {
+    if NaiveDate::parse_from_str(val, "%Y-%m-%d").is_ok() {
+        Ok(())
+    } else {
+        Err(ValidationError::new("date_format"))
+    }
+}
+
+fn validate_sort_by(val: &str) -> Result<(), ValidationError> {
+    if matches!(
+        val,
+        "created_at"
+            | "updated_at"
+            | "sla_deadline"
+            | "priority_id"
+            | "status_id"
+            | "ticket_number"
+    ) {
+        Ok(())
+    } else {
+        Err(ValidationError::new("sort_by"))
+    }
+}
+
+fn validate_sort_dir(val: &str) -> Result<(), ValidationError> {
+    if matches!(val, "asc" | "desc") {
+        Ok(())
+    } else {
+        Err(ValidationError::new("sort_dir"))
+    }
+}
+
+fn validate_min_one(val: &str) -> Result<(), ValidationError> {
+    match val.parse::<i64>() {
+        Ok(n) if n >= 1 => Ok(()),
+        Ok(_) => {
+            let mut err = ValidationError::new("min");
+            err.message = Some("Halaman minimal 1.".into());
+            Err(err)
+        }
+        Err(_) => {
+            let mut err = ValidationError::new("integer");
+            err.message = Some("Halaman harus berupa angka.".into());
+            Err(err)
+        }
+    }
+}
+
+fn validate_per_page(val: &str) -> Result<(), ValidationError> {
+    match val.parse::<i64>() {
+        Ok(n) if n >= 1 => Ok(()),
+        Ok(_) => {
+            let mut err = ValidationError::new("min");
+            err.message = Some("Per halaman minimal 1.".into());
+            Err(err)
+        }
+        Err(_) => {
+            let mut err = ValidationError::new("integer");
+            err.message = Some("Per halaman harus berupa angka.".into());
+            Err(err)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Validate)]
+pub struct IndexTicketQuery {
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub search: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(
+        function = "validate_comma_ids",
+        message = "Filter status tidak valid."
+    ))]
+    pub status_id: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(
+        function = "validate_comma_ids",
+        message = "Filter prioritas tidak valid."
+    ))]
+    pub priority_id: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(
+        function = "validate_comma_ids",
+        message = "Filter kategori tidak valid."
+    ))]
+    pub category_id: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(
+        function = "validate_technician_filter",
+        message = "Filter teknisi tidak valid."
+    ))]
+    pub technician_id: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(
+        function = "validate_uuid_filter",
+        message = "Filter pelapor tidak valid."
+    ))]
+    pub reporter_id: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(
+        function = "validate_positive_int",
+        message = "Filter departemen tidak valid."
+    ))]
+    pub department_id: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(
+        function = "validate_uuid_filter",
+        message = "Filter aset tidak valid."
+    ))]
+    pub asset_id: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(function = "validate_sla_status", message = "Filter SLA tidak valid."))]
+    pub sla_status: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(function = "validate_ymd_date", message = "Tanggal awal tidak valid."))]
+    pub created_from: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(function = "validate_ymd_date", message = "Tanggal akhir tidak valid."))]
+    pub created_to: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(function = "validate_sort_by", message = "Kolom sort_by tidak valid."))]
+    pub sort_by: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(
+        function = "validate_sort_dir",
+        message = "Arah pengurutan tidak valid."
+    ))]
+    pub sort_dir: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(function = "validate_min_one"))]
+    pub page: Option<String>,
+
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[validate(custom(function = "validate_per_page"))]
+    pub per_page: Option<String>,
+}
+
+impl IndexTicketQuery {
+    pub fn parse_ids(raw: &Option<String>) -> Vec<i32> {
+        raw.as_deref()
+            .map(|s| s.split(',').filter_map(|p| p.parse::<i32>().ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn page_or_default(&self) -> i64 {
+        self.page
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    pub fn per_page_clamped(&self) -> i64 {
+        self.per_page
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(10)
+            .clamp(1, 100)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketListItemResponse {
+    pub id: Uuid,
+    pub ticket_number: String,
+    pub title: String,
+
+    pub status: TicketStatusInfo,
+    pub priority: TicketPriorityInfo,
+    pub category: TicketCategoryInfo,
+    pub reporter: TicketListReporterInfo,
+    pub technician: Option<TicketTechnicianInfo>,
+
+    pub sla_deadline: Option<DateTime<Utc>>,
+    pub sla_breached: bool,
+    pub sla_status: String,
+    pub created_at: DateTime<Utc>,
+}

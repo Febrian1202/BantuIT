@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use serde_json::{Map, Value::Object, json, to_value};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -6,7 +6,8 @@ use uuid::Uuid;
 use crate::{
     application::{
         dtos::{
-            CreateTicketRequest, TicketAssetInfo, TicketCategoryInfo, TicketDepartmentInfo,
+            CreateTicketRequest, IndexTicketQuery, TicketAssetInfo, TicketCategoryInfo,
+            TicketDepartmentInfo, TicketListItemResponse, TicketListReporterInfo,
             TicketPriorityInfo, TicketReporterInfo, TicketResponse, TicketStatusInfo,
             TicketTechnicianInfo, UpdateTicketRequest,
         },
@@ -15,19 +16,19 @@ use crate::{
             sla::SlaService,
         },
     },
-    common::AppError,
+    common::{AppError, PaginationMeta},
     domain::{
         authorization::resolve_ticket_actors,
         enums::{
             AssetStatus::{Lost, Retired},
             AuditAction::{self, Create},
-            AuditModule, RoleName,
+            AuditModule, RoleName, TechnicianFilter,
             TicketActor::{self},
             TicketStatusName::{self, Open},
         },
         models::{
             Asset, CreateTicketRow, Department, Ticket, TicketCategory, TicketCategoryWithParent,
-            TicketPriority, User,
+            TicketPriority, User, ticket::TicketFilter,
         },
         repositories::{
             asset::{DynAssetAssignmentRepo, DynAssetRepo},
@@ -106,6 +107,153 @@ impl TicketService {
 
     pub async fn get_by_id(&self, id: Uuid) -> Result<Ticket, AppError> {
         self.ticket.ticket_repo.find_by_id(id).await
+    }
+
+    pub async fn list_ticket(
+        &self,
+        query: IndexTicketQuery,
+        actor: User,
+    ) -> Result<(Vec<TicketListItemResponse>, PaginationMeta), AppError> {
+        // Role Scoping
+        let is_privileged = actor.role_name.is_admin()
+            || actor
+                .role_name
+                .has_role(&[RoleName::Manager, RoleName::Technician]);
+
+        let reporter_id = if !is_privileged {
+            // Employee
+            Some(actor.id)
+        } else {
+            query
+                .reporter_id
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s).ok())
+        };
+
+        // Normalisasi Pagination
+        let page = query.page_or_default();
+        let per_page = query.per_page_clamped();
+        let offset = (page - 1) * per_page;
+
+        // Parse seluruh filter
+        let technician = query.technician_id.as_deref().and_then(|s| {
+            if s == "unassigned" {
+                Some(TechnicianFilter::Unassigned)
+            } else {
+                Uuid::parse_str(s).ok().map(TechnicianFilter::Id)
+            }
+        });
+
+        let created_from = query.created_from.as_deref().and_then(|s| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|dt| dt.and_utc())
+        });
+
+        let created_to = query.created_to.as_deref().and_then(|s| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_nano_opt(23, 59, 59, 999_999_999))
+                .map(|dt| dt.and_utc())
+        });
+
+        let filter = TicketFilter {
+            search: query.search.clone(),
+            status_ids: IndexTicketQuery::parse_ids(&query.status_id),
+            priority_ids: IndexTicketQuery::parse_ids(&query.priority_id),
+            category_ids: IndexTicketQuery::parse_ids(&query.category_id),
+            technician,
+            reporter_id,
+            department_id: query.department_id.as_deref().and_then(|s| s.parse().ok()),
+            asset_id: query
+                .asset_id
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s).ok()),
+            sla_status: query.sla_status,
+            created_from,
+            created_to,
+            sort_by: query.sort_by.unwrap_or_else(|| "created_at".to_string()),
+            sort_dir: query.sort_dir.unwrap_or_else(|| "desc".to_string()),
+        };
+
+        // Eksekusi query
+        let (rows, total) = self
+            .ticket
+            .ticket_repo
+            .paginate_tickets(&filter, per_page, offset)
+            .await?;
+
+        // Map TicketListRow -> TicketListItemResponse
+        let now = Utc::now();
+        let items: Vec<TicketListItemResponse> = rows
+            .into_iter()
+            .map(|row| {
+                let sla_status = SlaService::resolve_sla_status(
+                    row.sla_breached,
+                    row.sla_deadline,
+                    row.status_is_closed,
+                    now,
+                )
+                .to_string();
+
+                let technician = match (row.technician_id, row.technician_full_name) {
+                    (Some(id), Some(full_name)) => Some(TicketTechnicianInfo { id, full_name }),
+                    _ => None,
+                };
+
+                TicketListItemResponse {
+                    id: row.id,
+                    ticket_number: row.ticket_number,
+                    title: row.title,
+                    status: TicketStatusInfo {
+                        id: row.status_id,
+                        name: row.status_name,
+                    },
+                    priority: TicketPriorityInfo {
+                        id: row.priority_id,
+                        name: row.priority_name,
+                        sla_minutes: row.priority_sla_minutes,
+                    },
+                    category: TicketCategoryInfo {
+                        id: row.category_id,
+                        name: row.category_name,
+                    },
+                    reporter: TicketListReporterInfo {
+                        id: row.reporter_id,
+                        full_name: row.reporter_full_name,
+                    },
+                    technician,
+                    sla_deadline: row.sla_deadline,
+                    sla_breached: row.sla_breached,
+                    sla_status,
+                    created_at: row.created_at,
+                }
+            })
+            .collect();
+
+        let last_page = if total == 0 {
+            1
+        } else {
+            (total + per_page - 1) / per_page
+        };
+        let from = if total == 0 || items.is_empty() {
+            None
+        } else {
+            Some(offset + 1)
+        };
+        let to = from.map(|f| f + items.len() as i64 - 1);
+
+        let meta = PaginationMeta {
+            current_page: page,
+            per_page,
+            total,
+            last_page,
+            from,
+            to,
+        };
+
+        Ok((items, meta))
     }
 
     pub async fn create_ticket(

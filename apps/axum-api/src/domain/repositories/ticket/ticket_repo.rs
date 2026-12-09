@@ -5,7 +5,10 @@ use uuid::Uuid;
 
 use crate::{
     common::AppError,
-    domain::models::{Ticket, ticket::CreateTicketRow},
+    domain::models::{
+        Ticket,
+        ticket::{CreateTicketRow, TicketFilter, TicketListRow},
+    },
 };
 use async_trait::async_trait;
 
@@ -31,6 +34,12 @@ pub trait TicketRepo: Send + Sync {
         conn: &mut PgConnection,
         ticket_id: Uuid,
     ) -> Result<(), AppError>;
+    async fn paginate_tickets(
+        &self,
+        filter: &TicketFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<TicketListRow>, i64), AppError>;
 }
 
 pub type DynTicketRepo = Arc<dyn TicketRepo>;

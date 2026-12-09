@@ -2,19 +2,35 @@ use axum::extract::State;
 
 use crate::{
     application::dtos::{
-        CreateTicketRequest, DeleteTicketResponse, TicketResponse, UpdateTicketRequest,
+        CreateTicketRequest, DeleteTicketResponse, IndexTicketQuery, TicketListItemResponse,
+        TicketResponse, UpdateTicketRequest,
     },
     common::{ApiResponse, ApiResult},
     domain::{
         authorization::{gate::Gate, policies::TicketPolicy},
-        enums::Ability::TicketCreate,
+        enums::Ability::{TicketCreate, TicketViewAny},
         models::Ticket,
     },
     interface::{
         AppState,
-        extractors::{AuthUser, ClientInfo, ValidatedJson},
+        extractors::{AuthUser, ClientInfo, ValidatedJson, ValidatedQuery},
     },
 };
+
+pub async fn index_ticket(
+    State(state): State<AppState>,
+    AuthUser(user, _): AuthUser,
+    ValidatedQuery(query): ValidatedQuery<IndexTicketQuery>,
+) -> ApiResult<Vec<TicketListItemResponse>> {
+    Gate::check(&user, TicketViewAny)?;
+    let (data, meta) = state.ticket_service.list_ticket(query, user).await?;
+
+    Ok(ApiResponse::paginated(
+        data,
+        meta,
+        "Tickets retrieved successfully.",
+    ))
+}
 
 pub async fn show_ticket(
     State(state): State<AppState>,
