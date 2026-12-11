@@ -1,8 +1,11 @@
 use async_trait::async_trait;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::{common::AppError, domain::repositories::ticket::TicketCommentRepo};
+use crate::{
+    common::AppError,
+    domain::{models::TicketComment, repositories::ticket::TicketCommentRepo},
+};
 
 pub struct TicketCommentRepository {
     pool: PgPool,
@@ -25,5 +28,25 @@ impl TicketCommentRepo for TicketCommentRepository {
         .await?;
 
         Ok(count)
+    }
+
+    async fn create_comment(
+        &self,
+        conn: &mut PgConnection,
+        ticket_id: Uuid,
+        actor_id: Uuid,
+        body: String,
+    ) -> Result<TicketComment, AppError> {
+        let comment = sqlx::query_file_as!(
+            TicketComment,
+            "./src/sql/ticket/comment/create_comment.sql",
+            ticket_id,
+            actor_id,
+            body
+        )
+        .fetch_one(conn)
+        .await?;
+
+        Ok(comment)
     }
 }

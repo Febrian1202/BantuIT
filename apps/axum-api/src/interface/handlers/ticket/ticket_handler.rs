@@ -3,7 +3,7 @@ use axum::extract::State;
 use crate::{
     application::dtos::{
         CreateTicketRequest, DeleteTicketResponse, IndexTicketQuery, TicketListItemResponse,
-        TicketResponse, UpdateTicketRequest,
+        TicketResponse, TicketStatusRequest, UpdateTicketRequest,
     },
     common::{ApiResponse, ApiResult},
     domain::{
@@ -97,5 +97,24 @@ pub async fn delete_ticket(
     Ok(ApiResponse::success(
         response,
         "Ticket deleted successfully.",
+    ))
+}
+
+pub async fn transition(
+    State(state): State<AppState>,
+    AuthUser(user, _): AuthUser,
+    client: ClientInfo,
+    ticket: Ticket,
+    ValidatedJson(payload): ValidatedJson<TicketStatusRequest>,
+) -> ApiResult<TicketResponse> {
+    TicketPolicy::change_status(&user, &ticket)?;
+    let response = state
+        .status_service
+        .transition(payload, ticket, user, client)
+        .await?;
+
+    Ok(ApiResponse::success(
+        response,
+        "Status updated successfully.",
     ))
 }

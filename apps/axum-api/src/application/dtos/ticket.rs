@@ -631,3 +631,11 @@ pub struct TicketListItemResponse {
     pub sla_status: String,
     pub created_at: DateTime<Utc>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+pub struct TicketStatusRequest {
+    pub status_id: i32,
+    #[validate(length(max = 2000, message = "Catatan tidak boleh lebih dari 2000 karakter"))]
+    pub note: Option<String>,
+    pub expected_status_id: Option<i32>,
+}

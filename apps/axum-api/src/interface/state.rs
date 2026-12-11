@@ -7,8 +7,10 @@ use crate::{
         admin::DepartmentService,
         audit::AuditLogger,
         auth::{AuthService, ProfileService},
+        notification::notification_service::NotificationService,
         ticket::{
-            TicketCategoryService, TicketPriorityService, TicketService, ticket_service::TicketRepo,
+            TicketCategoryService, TicketPriorityService, TicketService,
+            ticket_service::TicketRepo, ticket_status_service::TicketStatusService,
         },
     },
     infrastructure::{
@@ -18,9 +20,11 @@ use crate::{
             audit::AuditLogRepository,
             auth::{AuthRepository, ProfileRepository},
             department::DepartmentRepository,
+            notification::NotificationRepository,
             ticket::{
                 TicketAttachmentRepository, TicketCategoryRepository, TicketCommentRepository,
                 TicketHistoryRepository, TicketPriorityRepository, TicketRepository,
+                TicketStatusRepository,
             },
             user::UserRepository,
         },
@@ -39,6 +43,7 @@ pub struct AppState {
     pub ticket_category_service: TicketCategoryService,
     pub ticket_priority_service: TicketPriorityService,
     pub department_service: DepartmentService,
+    pub status_service: TicketStatusService,
     pub rate_limit: RateLimiterRegistry,
 }
 
@@ -81,9 +86,14 @@ impl AppState {
         let ticket_priority_service =
             TicketPriorityService::new(pool.clone(), priority_repo.clone(), audit_logger.clone());
 
+        // Setup NotificationRepo
+        let pg_notif_repo = NotificationRepository::new(pool.clone());
+        let notif_repo = Arc::new(pg_notif_repo);
+        let notif_service = NotificationService::new(notif_repo);
+
         // Setup StatusRepo
-        // let pg_status_repo = TicketStatusRepository::new(pool.clone());
-        // let status_repo = Arc::new(pg_status_repo);
+        let pg_status_repo = TicketStatusRepository::new(pool.clone());
+        let status_repo = Arc::new(pg_status_repo);
 
         // Setup HistoryRepo
         let pg_history_repo = TicketHistoryRepository::new(pool.clone());
@@ -110,20 +120,33 @@ impl AppState {
         let ticket_repo = Arc::new(pg_ticket_repo);
         let ticket_service = TicketService::new(
             TicketRepo::new(
-                ticket_repo,
+                ticket_repo.clone(),
                 category_repo,
                 priority_repo,
                 attachment_repo,
-                comment_repo,
-                history_repo,
+                comment_repo.clone(),
+                history_repo.clone(),
             ),
             asset_repo,
             assignment_repo,
             // status_repo,
-            user_repo,
+            user_repo.clone(),
             department_repo,
-            audit_logger,
+            audit_logger.clone(),
             pool.clone(),
+        );
+
+        // Setup TicketStatusService
+        let status_service = TicketStatusService::new(
+            pool.clone(),
+            status_repo,
+            ticket_repo,
+            history_repo,
+            comment_repo,
+            user_repo,
+            ticket_service.clone(),
+            notif_service,
+            audit_logger,
         );
 
         // Setup rate-limit
@@ -139,6 +162,7 @@ impl AppState {
             rate_limit,
             ticket_category_service,
             ticket_priority_service,
+            status_service,
             department_service,
         }
     }

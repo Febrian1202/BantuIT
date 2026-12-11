@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, query_file_as, query_file_scalar};
 use uuid::Uuid;
 
@@ -267,5 +268,41 @@ impl TicketRepo for TicketRepository {
         let (total, rows) = tokio::try_join!(count_fut, rows_fut)?;
 
         Ok((rows, total))
+    }
+
+    async fn find_by_id_for_update(
+        &self,
+        conn: &mut PgConnection,
+        id: Uuid,
+    ) -> Result<Ticket, AppError> {
+        Ok(
+            sqlx::query_file_as!(Ticket, "./src/sql/ticket/find_by_id_for_update.sql", id)
+                .fetch_one(conn)
+                .await?,
+        )
+    }
+
+    async fn update_transition_state(
+        &self,
+        conn: &mut PgConnection,
+        ticket_id: Uuid,
+        status_to: i32,
+        tech_id: Option<Uuid>,
+        resolved_at: Option<DateTime<Utc>>,
+        closed_at: Option<DateTime<Utc>>,
+    ) -> Result<Ticket, AppError> {
+        let updated_ticket = sqlx::query_file_as!(
+            Ticket,
+            "./src/sql/ticket/update_transition_state.sql",
+            ticket_id,
+            status_to,
+            tech_id,
+            resolved_at,
+            closed_at
+        )
+        .fetch_one(conn)
+        .await?;
+
+        Ok(updated_ticket)
     }
 }

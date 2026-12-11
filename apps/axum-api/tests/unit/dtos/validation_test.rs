@@ -1,8 +1,8 @@
 use bantuit::application::dtos::{
     CreateDepartmentRequest, CreateTicketCategoryRequest, CreateTicketPriorityRequest,
-    CreateTicketRequest, IndexTicketQuery, LoginRequest, UpdateDepartmentRequest,
-    UpdatePasswordRequest, UpdateProfileRequest, UpdateTicketCategoryRequest,
-    UpdateTicketPriorityRequest, UpdateTicketRequest,
+    CreateTicketRequest, IndexTicketQuery, LoginRequest, TicketStatusRequest,
+    UpdateDepartmentRequest, UpdatePasswordRequest, UpdateProfileRequest,
+    UpdateTicketCategoryRequest, UpdateTicketPriorityRequest, UpdateTicketRequest,
 };
 use serde_json::json;
 use validator::Validate;
@@ -615,6 +615,35 @@ fn test_index_ticket_query_validation_fails_on_invalid_params() {
         assert_eq!(errs[field][0].message.as_deref(), Some(expected_msg));
     }
 }
+
+#[test]
+fn test_ticket_status_request_validation_success() {
+    let req = TicketStatusRequest {
+        status_id: 3,
+        note: Some("N".repeat(2000)),
+        expected_status_id: Some(1),
+    };
+    assert!(req.validate().is_ok());
+
+    let req_minimal = TicketStatusRequest {
+        status_id: 4,
+        note: None,
+        expected_status_id: None,
+    };
+    assert!(req_minimal.validate().is_ok());
+}
+
+#[test]
+fn test_ticket_status_request_fails_on_note_exceeding_2000_chars() {
+    let req = TicketStatusRequest {
+        status_id: 5,
+        note: Some("N".repeat(2001)),
+        expected_status_id: None,
+    };
+    let err = req.validate().unwrap_err();
+    assert!(err.field_errors().contains_key("note"));
+}
+
 
 
 

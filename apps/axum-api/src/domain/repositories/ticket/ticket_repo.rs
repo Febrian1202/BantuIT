@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -40,6 +41,20 @@ pub trait TicketRepo: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<TicketListRow>, i64), AppError>;
+    async fn find_by_id_for_update(
+        &self,
+        conn: &mut PgConnection,
+        id: Uuid,
+    ) -> Result<Ticket, AppError>;
+    async fn update_transition_state(
+        &self,
+        conn: &mut PgConnection,
+        ticket_id: Uuid,
+        status_to: i32,
+        tech_id: Option<Uuid>,
+        resolved_at: Option<DateTime<Utc>>,
+        closed_at: Option<DateTime<Utc>>,
+    ) -> Result<Ticket, AppError>;
 }
 
 pub type DynTicketRepo = Arc<dyn TicketRepo>;

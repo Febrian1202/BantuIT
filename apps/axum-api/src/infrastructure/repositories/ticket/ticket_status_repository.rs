@@ -30,4 +30,14 @@ impl TicketStatusRepo for TicketStatusRepository {
         .await?;
         Ok(status)
     }
+
+    async fn find_by_id(&self, id: i32) -> Result<Option<TicketStatus>, AppError> {
+        Ok(sqlx::query_file_as!(
+            TicketStatus,
+            "./src/sql/ticket/status/find_status_by_id.sql",
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await?)
+    }
 }

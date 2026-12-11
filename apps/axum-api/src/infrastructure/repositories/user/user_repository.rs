@@ -30,4 +30,12 @@ impl UserRepo for UserRepository {
 
         Ok(user)
     }
+
+    async fn get_active_manager(&self) -> Result<Vec<User>, AppError> {
+        let managers = sqlx::query_file_as!(User, "./src/sql/user/get_active_managers.sql")
+            .fetch_all(&self.pool)
+            .await?;
+
+        Ok(managers)
+    }
 }

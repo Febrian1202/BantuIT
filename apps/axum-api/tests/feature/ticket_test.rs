@@ -2532,3 +2532,672 @@ async fn test_index_ticket_pagination_meta_structure_and_per_page_clamping() {
         .unwrap();
     assert_eq!(response_json(res_clamp).await["meta"]["per_page"], 100);
 }
+
+#[tokio::test]
+async fn test_transition_unauthenticated_and_must_change_password() {
+    let (state, app) = setup_test_app().await;
+
+    let res_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{}/status", Uuid::now_v7()))
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 3 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let (_tech, token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, true, UserStatus::Active).await;
+
+    let res_pwd = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{}/status", Uuid::now_v7()))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 3 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_pwd.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_transition_policy_and_illegal_transitions_return_403_404_422() {
+    let (state, app) = setup_test_app().await;
+
+    let (_emp_a, emp_a_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (_emp_b, emp_b_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (tech_a, _tech_a_token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, false, UserStatus::Active).await;
+    let (_tech_b, tech_b_token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, false, UserStatus::Active).await;
+    let (_mgr, mgr_token, _) =
+        insert_test_user(&state.pool, RoleName::Manager, false, UserStatus::Active).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_a_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Test Transition Rules",
+                        "description": "Desc",
+                        "category_id": 1,
+                        "priority_id": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ticket_id: Uuid = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // 1. Employee B mencoba ubah status tiket Employee A -> 404 Not Found
+    let res_other_emp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_b_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 3 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_other_emp.status(), StatusCode::NOT_FOUND);
+
+    // 2. status_id tidak valid (99) -> 422
+    let res_bad_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 99 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad_status.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response_json(res_bad_status).await["errors"]["status_id"][0],
+        "Status yang dipilih tidak valid."
+    );
+
+    // 3. expected_status_id tidak valid (99) -> 422
+    let res_bad_expected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "status_id": 3, "expected_status_id": 99 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad_expected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response_json(res_bad_expected).await["errors"]["expected_status_id"][0],
+        "Expected status yang dipilih tidak valid."
+    );
+
+    // 4. Same status (OPEN -> OPEN) -> 422
+    let res_same = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 1 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_same.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. OPEN -> ASSIGNED via /status ditolak 422 ("... melalui endpoint ini.")
+    let res_assigned = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 2 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_assigned.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        response_json(res_assigned).await["errors"]["status_id"][0]
+            .as_str()
+            .unwrap()
+            .contains("melalui endpoint ini.")
+    );
+
+    // 6. Manager mencoba OPEN -> IN_PROGRESS tanpa teknisi -> 422
+    let res_no_tech = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 3 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_no_tech.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        response_json(res_no_tech).await["errors"]["status_id"][0]
+            .as_str()
+            .unwrap()
+            .contains("belum ada teknisi")
+    );
+
+    // 7. Tiket di-assign ke Technician A -> Technician B ditolak 403
+    sqlx::query("UPDATE tickets SET status_id = 2, technician_id = $2 WHERE id = $1")
+        .bind(ticket_id)
+        .bind(tech_a.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let res_tech_b = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {tech_b_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 3 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_tech_b.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_transition_expected_status_id_mismatch_returns_409_conflict() {
+    let (state, app) = setup_test_app().await;
+
+    let (_emp, emp_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (_tech, tech_token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, false, UserStatus::Active).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Test Optimistic Lock 409",
+                        "description": "Desc",
+                        "category_id": 1,
+                        "priority_id": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ticket_id = response_json(create_res).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Tiket masih OPEN (1), client mengirim expected_status_id = 2 -> 409 Conflict
+    let res_conflict = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {tech_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "status_id": 3,
+                        "expected_status_id": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_conflict.status(), StatusCode::CONFLICT);
+    let json_conflict = response_json(res_conflict).await;
+    assert_eq!(json_conflict["success"], false);
+    assert_eq!(
+        json_conflict["message"],
+        "Ticket status has changed since it was loaded. Please refresh and try again."
+    );
+}
+
+#[tokio::test]
+async fn test_transition_full_lifecycle_self_assign_resolve_reopen_close_and_notifications() {
+    let (state, app) = setup_test_app().await;
+
+    let (emp, emp_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (tech, tech_token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, false, UserStatus::Active).await;
+    let (mgr, mgr_token, _) =
+        insert_test_user(&state.pool, RoleName::Manager, false, UserStatus::Active).await;
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/tickets")
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Server Down",
+                        "description": "Nginx tidak merespons",
+                        "category_id": 3,
+                        "priority_id": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created_json = response_json(create_res).await;
+    let ticket_id: Uuid = created_json["data"]["id"].as_str().unwrap().parse().unwrap();
+
+    // 1. Technician Self-Assign: OPEN (1) -> IN_PROGRESS (3)
+    let res_self_assign = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {tech_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "status_id": 3,
+                        "expected_status_id": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_self_assign.status(), StatusCode::OK);
+    let json_self = response_json(res_self_assign).await;
+    assert_eq!(json_self["message"], "Status updated successfully.");
+    assert_eq!(json_self["data"]["status"]["name"], "IN_PROGRESS");
+    assert_eq!(json_self["data"]["technician"]["id"], tech.id.to_string());
+
+    let self_assign_notif = sqlx::query!(
+        "SELECT type, data FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2",
+        emp.id,
+        ticket_id.to_string()
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("Notifikasi self-assign untuk reporter harus ada");
+    assert_eq!(self_assign_notif.r#type, "TICKET_SELF_ASSIGNED");
+    assert_eq!(
+        self_assign_notif.data["url"],
+        format!("/tickets/{ticket_id}")
+    );
+
+    // 2. Technician Resolve: IN_PROGRESS (3) -> RESOLVED (4) dengan note
+    let res_resolve = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {tech_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "status_id": 4,
+                        "note": "Service Nginx sudah direstart",
+                        "expected_status_id": 3
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_resolve.status(), StatusCode::OK);
+    let json_resolve = response_json(res_resolve).await;
+    assert_eq!(json_resolve["data"]["status"]["name"], "RESOLVED");
+    assert!(json_resolve["data"]["resolved_at"].is_string());
+    assert_eq!(json_resolve["data"]["sla_status"], "on_track");
+    assert_eq!(json_resolve["data"]["comments_count"], 1);
+
+    let resolve_notif = sqlx::query!(
+        "SELECT type FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2 AND type = 'TICKET_RESOLVED'",
+        emp.id,
+        ticket_id.to_string()
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap();
+    assert!(resolve_notif.is_some());
+
+    // 3. Employee Reopen: RESOLVED (4) -> IN_PROGRESS (3)
+    let res_reopen = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "status_id": 3,
+                        "note": "Masih error 502"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_reopen.status(), StatusCode::OK);
+    let json_reopen = response_json(res_reopen).await;
+    assert_eq!(json_reopen["data"]["status"]["name"], "IN_PROGRESS");
+    assert!(json_reopen["data"]["resolved_at"].is_null());
+
+    // Reopen harus mengirim notifikasi ke Technician DAN active Manager (bukan Employee actor)
+    let reopen_tech = sqlx::query!(
+        "SELECT type FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2 AND type = 'TICKET_REOPENED'",
+        tech.id,
+        ticket_id.to_string()
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap();
+    assert!(reopen_tech.is_some());
+
+    let reopen_mgr = sqlx::query!(
+        "SELECT type FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2 AND type = 'TICKET_REOPENED'",
+        mgr.id,
+        ticket_id.to_string()
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap();
+    assert!(reopen_mgr.is_some());
+
+    let reopen_emp = sqlx::query!(
+        "SELECT type FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2 AND type = 'TICKET_REOPENED'",
+        emp.id,
+        ticket_id.to_string()
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap();
+    assert!(reopen_emp.is_none());
+
+    // 4. Technician Resolve lagi -> Employee Close (RESOLVED -> CLOSED)
+    let res_resolve2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {tech_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 4 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_resolve2.status(), StatusCode::OK);
+
+    let res_close = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 5 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_close.status(), StatusCode::OK);
+    let json_close = response_json(res_close).await;
+    assert_eq!(json_close["data"]["status"]["name"], "CLOSED");
+    assert!(json_close["data"]["closed_at"].is_string());
+    assert_eq!(json_close["data"]["available_actions"], json!([]));
+
+    let close_notif = sqlx::query!(
+        "SELECT type FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2 AND type = 'TICKET_CLOSED'",
+        tech.id,
+        ticket_id.to_string()
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap();
+    assert!(close_notif.is_some());
+
+    // 5. Tiket CLOSED tidak bisa ditransisikan lagi oleh siapa pun (termasuk Manager) -> 422
+    let res_from_closed = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{ticket_id}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 3 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_from_closed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn test_transition_cancel_requires_note_and_unassign_releases_technician() {
+    let (state, app) = setup_test_app().await;
+
+    let (emp, emp_token, _) =
+        insert_test_user(&state.pool, RoleName::Employee, false, UserStatus::Active).await;
+    let (tech, _tech_token, _) =
+        insert_test_user(&state.pool, RoleName::Technician, false, UserStatus::Active).await;
+    let (_mgr, mgr_token, _) =
+        insert_test_user(&state.pool, RoleName::Manager, false, UserStatus::Active).await;
+
+    // Buat 2 tiket, set keduanya ASSIGNED ke tech
+    let mut ticket_ids = Vec::new();
+    for i in 1..=2 {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tickets")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, format!("Bearer {emp_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("Cancel/Unassign {i}"),
+                            "description": "Desc",
+                            "category_id": 1,
+                            "priority_id": 2
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tid: Uuid = response_json(r).await["data"]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        sqlx::query("UPDATE tickets SET status_id = 2, technician_id = $2 WHERE id = $1")
+            .bind(tid)
+            .bind(tech.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        ticket_ids.push(tid);
+    }
+
+    let cancel_tid = ticket_ids[0];
+    let unassign_tid = ticket_ids[1];
+
+    // 1. Cancel tanpa note / spasi kosong -> 422
+    let res_cancel_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{cancel_tid}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "status_id": 5, "note": "   " }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cancel_empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        response_json(res_cancel_empty).await["errors"]["status_id"][0]
+            .as_str()
+            .unwrap()
+            .contains("tanpa alasan")
+    );
+
+    // 2. Cancel dengan note valid -> 200 OK, notifikasi dikirim ke reporter dan teknisi
+    let res_cancel_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{cancel_tid}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "status_id": 5, "note": "Tiket duplikat" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cancel_ok.status(), StatusCode::OK);
+    let json_cancel = response_json(res_cancel_ok).await;
+    assert_eq!(json_cancel["data"]["status"]["name"], "CLOSED");
+    assert_eq!(json_cancel["data"]["comments_count"], 1);
+
+    let cancel_emp = sqlx::query!(
+        "SELECT type FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2 AND type = 'TICKET_CANCELLED'",
+        emp.id,
+        cancel_tid.to_string()
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap();
+    assert!(cancel_emp.is_some());
+
+    let cancel_tech = sqlx::query!(
+        "SELECT type FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2 AND type = 'TICKET_CANCELLED'",
+        tech.id,
+        cancel_tid.to_string()
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap();
+    assert!(cancel_tech.is_some());
+
+    // 3. Unassign via /status: ASSIGNED (2) -> OPEN (1) -> technician_id jadi null, notif ke old tech
+    let res_unassign = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/tickets/{unassign_tid}/status"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {mgr_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status_id": 1 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_unassign.status(), StatusCode::OK);
+    let json_unassign = response_json(res_unassign).await;
+    assert_eq!(json_unassign["data"]["status"]["name"], "OPEN");
+    assert!(json_unassign["data"]["technician"].is_null());
+
+    let unassign_notif = sqlx::query!(
+        "SELECT type FROM notifications WHERE user_id = $1 AND data->>'ticket_id' = $2 AND type = 'TICKET_UNASSIGNED'",
+        tech.id,
+        unassign_tid.to_string()
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap();
+    assert!(unassign_notif.is_some());
+
+    let unassign_history = sqlx::query!(
+        "SELECT old_value, new_value FROM ticket_histories WHERE ticket_id = $1 AND field_change = 'technician_id'",
+        unassign_tid
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(unassign_history.old_value, Some(tech.full_name));
+    assert_eq!(unassign_history.new_value, None);
+}
