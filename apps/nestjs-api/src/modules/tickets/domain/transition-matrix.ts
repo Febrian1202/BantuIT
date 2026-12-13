@@ -82,7 +82,7 @@ export function canTransition(
   to: TicketStatusName,
   actors: TicketActor[],
 ): boolean {
-  if (from === to) false;
+  if (from === to) return false;
 
   const allowed = TRANSITION_RULES[from]?.[to] ?? [];
   return actors.some((actor) => allowed.includes(actor));
