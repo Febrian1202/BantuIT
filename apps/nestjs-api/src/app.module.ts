@@ -1,10 +1,6 @@
 import { Module } from '@nestjs/common';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
-import {
-  HealthController,
-  VersionController,
-} from './modules/health/health.controller.js';
 import { HealthModule } from './modules/health/health.module.js';
 import { ConfigModule } from '@nestjs/config';
 import { LoggerModule } from 'nestjs-pino';
@@ -28,7 +24,13 @@ import { AbilityGuard } from './common/guards/ability.guard.js';
           process.env.NODE_ENV !== 'production'
             ? { target: 'pino-pretty', options: { singleLine: true } }
             : undefined,
-        redact: ['req.headers.authorization'],
+        redact: ['req.headers.authorization', 'req.headers.cookie'],
+        serializers: {
+          req: (req) => ({ id: req.id, method: req.method, url: req.url }),
+          res: (res) => ({ statusCode: res.statusCode }),
+        },
+        customSuccessMessage: (req, res, responseTime) =>
+          `${req.method} ${req.url} ${res.statusCode} = ${responseTime}ms`,
       },
     }),
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
@@ -36,7 +38,7 @@ import { AbilityGuard } from './common/guards/ability.guard.js';
     DatabaseModule,
     HealthModule,
   ],
-  controllers: [AppController, HealthController, VersionController],
+  controllers: [AppController],
   providers: [
     AppService,
     { provide: APP_FILTER, useClass: GlobalExceptionFilter },
